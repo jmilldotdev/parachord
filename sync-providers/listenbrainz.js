@@ -644,6 +644,26 @@ module.exports = {
   // Match that contract.
   displayName: 'ListenBrainz',
   capabilities,
+  // No native id: ListenBrainz keeps no library of tracks, albums or artists
+  // here (#1518; src/renderer/lib/collection-push.js).
+  nativeIdKey: null,
+  // Its playlist push rules (#1518), read by the push loops through
+  // sync-engine/playlist-push-candidate.js createBlockedByRules and
+  // pushFailureBreaker (docs/architecture/sync.md "ListenBrainz Specifics"):
+  //   mirrorsOnlyOnOptIn  a playlist pulled from ListenBrainz isn't mirrored to
+  //                       another service unless you opt it in (#911: enabling
+  //                       Spotify sync must not push a whole pulled LB library);
+  //   hostedNeedsOptIn    a hosted XSPF isn't created here without an opt-in (its
+  //                       tracks rarely carry the MBIDs LB needs: an empty create);
+  //   createNeedsOptIn    your playlists are created here only with "push local
+  //                       playlists" on (pushLocalPlaylists), or an override
+  //                       naming LB (no flood of private LB playlists);
+  //   pushFailureBreaker  stop after this many failed writes in a row this cycle
+  //                       (#868: rate-limited or unreachable; resume next cycle);
+  //   importsAllPlaylists every playlist is imported unless excluded (#911): the
+  //                       setup dialog's selection is an exclude list
+  //                       (src/renderer/lib/sync-setup-defaults.js).
+  playlistRules: { mirrorsOnlyOnOptIn: true, hostedNeedsOptIn: true, createNeedsOptIn: true, pushFailureBreaker: 3, importsAllPlaylists: true },
   checkAuth,
   fetchPlaylists,
   fetchPlaylistTracks,
