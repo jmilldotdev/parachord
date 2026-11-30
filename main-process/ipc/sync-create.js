@@ -23,6 +23,7 @@
 
 const { channelGateBlocksCreate, findNonOwnedSourceConflict } = require('../../sync-engine/playlist-push-candidate');
 const { pushHold } = require('../../sync-engine/push-hold');
+const { copyDescription, remotesClaimedElsewhere } = require('../../sync-engine/playlist-copies');
 
 function registerSyncCreateIpc({
   ipcMain,
@@ -33,11 +34,14 @@ function registerSyncCreateIpc({
   lbHydrationOpts,
   achordion,
   syncLinks,
+  getLocalPlaylist = () => null,
+  getLocalPlaylists = () => [],
+  getSuppressedPlaylists = () => ({}),
 }) {
   const { getSyncLinks, setSyncLink, removeSyncLink } = syncLinks;
 
 // Create a new playlist on a remote service from a local playlist
-ipcMain.handle('sync:create-playlist', async (event, providerId, name, description, tracks, localPlaylistId = null) => {
+ipcMain.handle('sync:create-playlist', async (event, providerId, name, description, tracks, localPlaylistId = null, copySource = null) => {
   // N-way mutual exclusion (parachord#911). In 'new' mode N-way owns remote
   // playlist creation; the legacy create gateway stands down so the two
   // engines don't both create remotes for the same local playlist.
@@ -162,6 +166,32 @@ ipcMain.handle('sync:create-playlist', async (event, providerId, name, descripti
     };
 
     // -----------------------------------------------------------------
+    // Step 0: a playlist pulled from this service goes to its own source.
+    //
+    // When the push loop finds no syncedTo entry for the playlist's own
+    // source service (a playlist with real edits to send back), it lands
+    // here. Its target is its source: never another playlist of the same
+    // name there (the name match below picks the richest, which gave 16
+    // Spotify-sourced playlists a second Spotify playlist as a "mirror",
+    // 2026-11-30), never a saved link to one, and never a new playlist. A
+    // source missing from a list that was read is reported, not replaced; a
+    // list that couldn't be read is retried.
+    // -----------------------------------------------------------------
+    const ownSource = localPlaylistId ? getLocalPlaylist(localPlaylistId)?.syncedFrom : null;
+    if (ownSource && ownSource.resolver === providerId && ownSource.externalId) {
+      const remote = await getRemotePlaylists();
+      if (remotePlaylistsFetchError) {
+        return { success: false, error: `Could not verify ${providerId} remote playlists: ${remotePlaylistsFetchError}. Will retry next cycle.`, retryable: true };
+      }
+      const source = remote.find(p => String(p.externalId) === String(ownSource.externalId));
+      if (!source) {
+        console.warn(`[Sync] "${name}"'s own ${providerId} source ${ownSource.externalId} isn't in its playlist list; not writing it anywhere else`);
+        return { success: false, error: 'source-missing', skipped: 'source-missing' };
+      }
+      return await linkToExisting(source, 'own-source');
+    }
+
+    // -----------------------------------------------------------------
     // Step 0a: ID-based link check (durable, rename-safe).
     //
     // The sync_playlist_links map is an independent source of truth that
@@ -229,7 +259,24 @@ ipcMain.handle('sync:create-playlist', async (event, providerId, name, descripti
     }
     if (remote.length > 0) {
       const normalized = (name || '').trim().toLowerCase();
-      const matches = remote.filter(p => p.isOwnedByUser && (p.name || '').trim().toLowerCase() === normalized);
+      // A remote whose playlist was deleted here and kept on the service is
+      // suppressed (Stop syncing): it belongs to that deleted playlist, so a
+      // same-named playlist makes its own copy rather than taking it over.
+      const suppressedIds = new Set(((getSuppressedPlaylists() || {})[providerId] || []).map(String));
+      const sameName = remote.filter(p => p.isOwnedByUser && (p.name || '').trim().toLowerCase() === normalized && !suppressedIds.has(String(p.externalId)));
+      // A same-name playlist that's another local playlist's source or mirror
+      // is that playlist's, never this one's copy: linking it pushed these
+      // tracks over it and left one remote under two playlists (#1716). When
+      // every match is taken, create nothing either: a new one would be a
+      // third playlist of that name. The pair is the cleanup's to settle.
+      const claimed = sameName.length > 0
+        ? remotesClaimedElsewhere(providerId, localPlaylistId, getLocalPlaylists(), getSyncLinks())
+        : new Set();
+      const matches = sameName.filter(p => !claimed.has(String(p.externalId)));
+      if (sameName.length > 0 && matches.length === 0) {
+        console.warn(`[Sync] Not linking or creating "${name}" on ${providerId}: its same-name ${providerId} playlist already belongs to another playlist here`);
+        return { success: false, error: 'name-claimed', skipped: 'name-claimed' };
+      }
       if (matches.length > 0) {
         matches.sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0));
         return await linkToExisting(matches[0], matches.length > 1 ? `name-match (${matches.length} candidates)` : 'name-match');
@@ -286,7 +333,16 @@ ipcMain.handle('sync:create-playlist', async (event, providerId, name, descripti
     // -----------------------------------------------------------------
     // Step 2: Create the playlist
     // -----------------------------------------------------------------
-    const { externalId, snapshotId } = await provider.createPlaylist(name, description, auth.token);
+    // A copy of a playlist from another service carries the marker naming
+    // it, so another client can tell it's a copy (sync-engine/playlist-copies.js,
+    // #1707).
+    // A link import from a plug-in has no sync-provider source; the app names
+    // it in copySource (src/renderer/lib/copy-source.js, #1710).
+    const local = localPlaylistId ? getLocalPlaylist(localPlaylistId) : null;
+    const createDescription = (local || copySource)
+      ? copyDescription({ ...(local || {}), description }, providerId, (SyncEngine.getAllProviders?.() || []), copySource)
+      : description;
+    const { externalId, snapshotId } = await provider.createPlaylist(name, createDescription, auth.token);
     console.log(`[Sync] Created playlist "${name}" on ${providerId}: ${externalId}`);
 
     // Record the new link in our durable map immediately — even if Step 3

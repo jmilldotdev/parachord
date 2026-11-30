@@ -13,7 +13,7 @@ const { registerSyncStartIpc } = require('../../main-process/ipc/sync-start');
 
 const SPOTIFY_SCOPES = ['user-library-read', 'user-follow-read', 'playlist-read-private'];
 
-function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', generatedToken = 'AM-DEV', SyncEngineSyncGate = null, syncLinks = () => ({}), shortCircuit = () => true, stagger = ({ selectedRemote }) => selectedRemote } = {}) {
+function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', generatedToken = 'AM-DEV', SyncEngineSyncGate = null, syncLinks = () => ({}), shortCircuit = () => true, stagger = ({ selectedRemote }) => selectedRemote, allProviders = null, channelOverrides = {} } = {}) {
   const store = {
     data: { ...storeData },
     // A copy, like electron-store (conf parses the file on every get).
@@ -32,7 +32,7 @@ function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', g
   const sent = [];
   const event = { sender: { send: (channel, payload) => sent.push({ channel, payload }) } };
 
-  const calls = { syncDataType: [], collectionWrites: [] };
+  const calls = { syncDataType: [], collectionWrites: [], links: [] };
   const providerObj = provider === null ? null : {
     id: 'fake',
     displayName: 'Fake',
@@ -46,7 +46,7 @@ function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', g
   };
   const SyncEngine = {
     getProvider: () => providerObj,
-    getAllProviders: () => (providerObj ? [providerObj] : []),
+    getAllProviders: () => allProviders || (providerObj ? [providerObj] : []),
     staggerPlaylistsForCycle: stagger,
     canShortCircuitPlaylistUpdate: shortCircuit,
     syncDataType: async (...args) => {
@@ -69,8 +69,9 @@ function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', g
     getGeneratedMusicKitToken: async () => generatedToken,
     writeCollectionAtomic: async (p, collection) => { calls.collectionWrites.push({ p, collection }); },
     getSyncLinks: syncLinks,
+    setSyncLink: (...args) => calls.links.push(args),
     legacyPlaylistSyncEnabled: () => true,
-    getChannelOverride: () => undefined,
+    getChannelOverride: (id) => channelOverrides[id],
   });
   return { handlers, store, event, sent, calls, providerObj };
 }
@@ -621,5 +622,136 @@ describe('activeSyncs wiring', () => {
     release();
     await expect(first).resolves.toMatchObject({ success: true, cancelled: true });
     await expect(handlers.get('sync:cancel')(null, 'listenbrainz')).resolves.toEqual({ success: false, error: 'No active sync' });
+  });
+});
+
+describe('sync:start links a copy made elsewhere instead of importing it (#1707)', () => {
+  const LB = { 'scrobbler-config-listenbrainz': { userToken: 'LB-TOK' } };
+  const event = { sender: { send() {} } };
+  const real = [require('../../sync-providers/spotify'), require('../../sync-providers/applemusic'), require('../../sync-providers/listenbrainz')];
+  const followed = {
+    id: 'spotify-followed',
+    title: 'Road Trip',
+    source: 'spotify-import',
+    tracks: [{ title: 'Song', artist: 'A' }],
+    syncedFrom: { resolver: 'spotify', externalId: 'followed' },
+    syncedTo: {},
+  };
+  const MBID = '1b2c3d4e-0000-4000-8000-000000000001';
+
+  function run(remotes, local = [followed], channelOverrides = {}) {
+    const fetched = [];
+    const harness = makeHarness({
+      allProviders: real,
+      channelOverrides,
+      shortCircuit: () => false,
+      provider: {
+        fetchPlaylists: async () => ({ playlists: remotes }),
+        fetchPlaylistTracks: async (id) => { fetched.push(id); return [{ title: 'Song', artist: 'A' }]; },
+      },
+      storeData: { ...LB, local_playlists: local },
+    });
+    return harness.handlers.get('sync:start')(event, 'listenbrainz', { settings: { syncPlaylists: true } })
+      .then((result) => ({ result, harness, fetched, saved: harness.store.data.local_playlists }));
+  }
+
+  test('your same-name copy of a followed playlist becomes its mirror: no second playlist, no track fetch', async () => {
+    const { result, harness, fetched, saved } = await run([{ id: `listenbrainz-${MBID}`, externalId: MBID, name: 'Road Trip', description: '', isOwnedByUser: true, snapshotId: 's1' }]);
+    expect(result.success).toBe(true);
+    expect(saved).toHaveLength(1);
+    expect(saved[0].syncedTo.listenbrainz).toMatchObject({ externalId: MBID, snapshotId: 's1', pendingAction: null });
+    expect(saved[0].syncedFrom).toEqual(followed.syncedFrom);
+    expect(harness.calls.links).toEqual([['spotify-followed', 'listenbrainz', MBID]]);
+    expect(fetched).toEqual([]);
+  });
+
+  test('a playlist someone else owns comes in as its own playlist, as before', async () => {
+    const { saved } = await run([{ id: `listenbrainz-${MBID}`, externalId: MBID, name: 'Road Trip', description: '', isOwnedByUser: false, snapshotId: 's1' }]);
+    expect(saved).toHaveLength(2);
+    expect(saved.find((p) => p.id === 'spotify-followed').syncedTo.listenbrainz).toBeUndefined();
+  });
+
+  test('a different name comes in as its own playlist, as before', async () => {
+    const { saved, harness } = await run([{ id: `listenbrainz-${MBID}`, externalId: MBID, name: 'Something else', description: '', isOwnedByUser: true, snapshotId: 's1' }]);
+    expect(saved).toHaveLength(2);
+    expect(harness.calls.links).toEqual([]);
+  });
+
+  // #1713: a playlist whose Sync menu leaves this service out is not given a
+  // mirror here, and its copy is not imported as a second playlist either.
+  test('a copy of a playlist whose channels leave this service out is neither linked nor imported', async () => {
+    const remote = { id: `listenbrainz-${MBID}`, externalId: MBID, name: 'Road Trip', description: '', isOwnedByUser: true, snapshotId: 's1' };
+    const { result, saved, harness, fetched } = await run([remote], [followed], { 'spotify-followed': ['spotify'] });
+    expect(result.success).toBe(true);
+    expect(saved).toHaveLength(1);
+    expect(saved[0].syncedTo.listenbrainz).toBeUndefined();
+    expect(harness.calls.links).toEqual([]);
+    expect(fetched).toEqual([]);
+  });
+
+  test('a copy is still linked when the playlist\'s channels include this service', async () => {
+    const remote = { id: `listenbrainz-${MBID}`, externalId: MBID, name: 'Road Trip', description: '', isOwnedByUser: true, snapshotId: 's1' };
+    const { saved, harness } = await run([remote], [followed], { 'spotify-followed': ['spotify', 'listenbrainz'] });
+    expect(saved).toHaveLength(1);
+    expect(saved[0].syncedTo.listenbrainz).toMatchObject({ externalId: MBID });
+    expect(harness.calls.links).toEqual([['spotify-followed', 'listenbrainz', MBID]]);
+  });
+});
+
+describe('sync:start marks the copies it already has with their source (#1707 step 3)', () => {
+  const LB = { 'scrobbler-config-listenbrainz': { userToken: 'LB-TOK' } };
+  const event = { sender: { send() {} } };
+  const real = [require('../../sync-providers/spotify'), require('../../sync-providers/applemusic'), require('../../sync-providers/listenbrainz')];
+  const mbid = (n) => `1b2c3d4e-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  const copy = (n) => ({
+    id: `spotify-s${n}`,
+    title: `List ${n}`,
+    description: '',
+    source: 'spotify-sync',
+    tracks: [],
+    syncedFrom: { resolver: 'spotify', externalId: `s${n}` },
+    syncedTo: { listenbrainz: { externalId: mbid(n) } },
+  });
+  const remote = (n, description = '') => ({ id: `listenbrainz-${mbid(n)}`, externalId: mbid(n), name: `List ${n}`, description, isOwnedByUser: true, snapshotId: 'x' });
+
+  function run(count, { failOn = null, described = () => '' } = {}) {
+    const writes = [];
+    const locals = Array.from({ length: count }, (_, i) => copy(i + 1));
+    const harness = makeHarness({
+      allProviders: real,
+      provider: {
+        fetchPlaylists: async () => ({ playlists: locals.map((_, i) => remote(i + 1, described(i + 1))) }),
+        fetchPlaylistTracks: async () => [],
+        updatePlaylistDetails: async (id, details) => {
+          if (id === failOn) throw new Error('nope');
+          writes.push([id, details]);
+        },
+      },
+      storeData: { ...LB, local_playlists: locals },
+    });
+    return harness.handlers.get('sync:start')(event, 'listenbrainz', { settings: { syncPlaylists: true } })
+      .then((result) => ({ result, writes }));
+  }
+
+  test('an unmarked copy gets the marker, with its own name, and no track push', async () => {
+    const { result, writes } = await run(1);
+    expect(result.success).toBe(true);
+    expect(writes).toEqual([[mbid(1), { name: 'List 1', description: 'Synced by Parachord from Spotify · https://open.spotify.com/playlist/s1' }]]);
+  });
+
+  test('at most 10 a sync', async () => {
+    const { writes } = await run(14);
+    expect(writes).toHaveLength(10);
+  });
+
+  test('a copy already marked is not written again', async () => {
+    const { writes } = await run(2, { described: (n) => `Synced by Parachord from Spotify · https://open.spotify.com/playlist/s${n}` });
+    expect(writes).toEqual([]);
+  });
+
+  test('a write that fails is logged and the sync goes on', async () => {
+    const { result, writes } = await run(2, { failOn: mbid(1) });
+    expect(result.success).toBe(true);
+    expect(writes.map(([id]) => id)).toEqual([mbid(2)]);
   });
 });

@@ -5461,6 +5461,9 @@ const {
   findNonOwnedSourceConflict,
   isPlaylistWritable,
 } = require('./sync-engine/playlist-push-candidate');
+// A remote another local playlist already has (its source or mirror) is never
+// a name-match's to take (#1716): relinkOrphansFor's guard.
+const { remotesClaimedElsewhere } = require('./sync-engine/playlist-copies');
 
 // parachord#953 — LB MBID-hydration flood guard. Singleton per process: a
 // persistent negative cache (electron-store `lb_mbid_hydration_cache`) + a
@@ -5755,7 +5758,7 @@ async function runNwayShadowReconcile(options = {}) {
   if (!nwayShouldRun(engineMode, { force, shadowFlag: isNwayShadowEnabled() })) {
     return { skipped: 'shadow-disabled' };
   }
-  const { bindProviderToken, makeStoreEffects, runNwayReconcileCycle, createHydrationCache } =
+  const { bindProviderToken, makeStoreEffects, runNwayReconcileCycle, createHydrationCache, nwayReconcilable } =
     require('./sync-engine/nway-reconcile-driver');
   // REAL writes only when armed ('new' mode) or the dev propagate flag; the
   // migration preview (forceDryRun) NEVER writes.
@@ -5774,9 +5777,13 @@ async function runNwayShadowReconcile(options = {}) {
     return p ? { ...p, writable: isPlaylistWritable(p) } : null;
   };
 
-  // Which providers are referenced by any tracked playlist's mirrors?
+  // The tracked playlists to run: still here, and not kept local only
+  // (#1729: Keep local only promises nothing is sent).
+  const reconcilable = nwayReconcilable(states, (id) => playlistById.get(id) || null);
+
+  // Which providers are referenced by those playlists' mirrors?
   const neededProviders = new Set();
-  for (const localId of Object.keys(states)) {
+  for (const localId of reconcilable) {
     for (const pid of Object.keys(mirrorsOf(localId))) neededProviders.add(pid);
   }
   // A provider the user switched off (the Sync menu's pause) is never called:
@@ -5820,8 +5827,7 @@ async function runNwayShadowReconcile(options = {}) {
 
   // Only run playlists at least one of whose mirrors we could bind (have a token).
   const runnableStates = {};
-  for (const localId of Object.keys(states)) {
-    if (!playlistById.has(localId)) continue;
+  for (const localId of reconcilable) {
     if (Object.keys(mirrorsOf(localId)).some((pid) => boundProviders[pid])) runnableStates[localId] = states[localId];
   }
 
@@ -6214,9 +6220,16 @@ function relinkOrphansFor(providerId, ownedRemote) {
 
   const linked = [];
   const ambiguous = [];
+  // A remote that's already another playlist's source or mirror is never an
+  // orphan's to take, the same guard as the create gateway's name-match
+  // (#1716). An orphan has no link to this provider, so none of these are its own.
+  const claimed = remotesClaimedElsewhere(providerId, null, localPlaylists, links);
+  // Nor is a remote whose playlist was deleted here and kept on the service
+  // (Stop syncing suppresses it): it belongs to that deleted playlist.
+  for (const id of ((store.get('suppressed_sync_playlists') || {})[providerId] || [])) claimed.add(String(id));
 
   for (const [key, orphanList] of orphansByName) {
-    const remoteMatches = remoteByName.get(key) || [];
+    const remoteMatches = (remoteByName.get(key) || []).filter(r => !claimed.has(String(r.externalId)));
     if (remoteMatches.length === 0) continue; // no remote match — create path will handle
 
     if (orphanList.length > 1) {
@@ -6917,6 +6930,7 @@ registerSyncStartIpc({
   },
   writeCollectionAtomic,
   getSyncLinks,
+  setSyncLink,
   legacyPlaylistSyncEnabled,
   getChannelOverride,
 });
@@ -6955,6 +6969,9 @@ const { registerSyncCreateIpc } = require('./main-process/ipc/sync-create');
 registerSyncCreateIpc({
   ipcMain,
   SyncEngine,
+  getLocalPlaylist: (id) => store.getPlaylist(id),
+  getLocalPlaylists: () => store.get('local_playlists') || [],
+  getSuppressedPlaylists: () => store.get('suppressed_sync_playlists') || {},
   legacyPlaylistSyncEnabled,
   getChannelOverride,
   resolveProviderToken: async (providerId) => {

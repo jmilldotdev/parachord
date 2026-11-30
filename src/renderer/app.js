@@ -1293,7 +1293,14 @@ const LoveImport = require('./lib/love-import');
 const { pushCollection, syncedKinds } = require('./lib/collection-push');
 const { usePluginLibraries } = require('./hooks/use-plugin-libraries');
 const { pushLocalPlaylistsDefault, selectionExcludes, uncheckedIds } = require('./lib/sync-setup-defaults');
-const { createBlockedByRules, pushFailureBreaker } = require('../../sync-engine/playlist-push-candidate');
+const { createBlockedByRules, pushFailureBreaker, canClearLocallyModified } = require('../../sync-engine/playlist-push-candidate');
+// What a copy of a link-imported playlist names as its source (#1710).
+const { copySourceFor } = require('./lib/copy-source');
+// Duplicate playlists, one copy from each service (#1716).
+const { findPlaylistTwins, mergedPlaylist } = require('../../sync-engine/playlist-twins');
+const { twinView, twinsSummary } = require('./lib/playlist-twins-view');
+const { tracksOnlyIn } = require('./lib/playlist-duplicates');
+const { PlaylistTwinDialog, PlaylistTwinsReview } = require('./components/playlist-twins');
 const { registerBuiltInLoveProviders, loveSyncRows } = require('./lib/love-providers');
 const { saveServicePlaylist: saveServicePlaylistLink } = require('./lib/save-service-playlist');
 const { loveTombstoneEntries } = LoveImport;
@@ -1311,7 +1318,7 @@ const TRACK_SOURCES_SAVE_DELAY_MS = 15 * 1000;
 const TRACK_SOURCES_SAVE_MAX_WAIT_MS = 60 * 1000;
 const { createFriendPollBackoff } = require('./lib/friend-poll-backoff');
 const { createBrokenArtRetry } = require('./lib/broken-art');
-const { cachedCoversToSeed, coverAttemptKey, coverFetchOrder } = require('./lib/playlist-cover-queue');
+const { cachedCoversToSeed, coverAttemptKey, coverFetchOrder, coverIsStale } = require('./lib/playlist-cover-queue');
 const { holdPreviousPlaybarArt, trackArtKey, playbarShowsTrack } = require('./lib/playbar-art');
 const { claimMediaSessionActions } = require('./lib/media-session-guard');
 const { playStartPending } = require('./lib/play-state');
@@ -2074,7 +2081,7 @@ const { PluginSettingsDialog } = require('./components/plugin-settings-dialog');
 // A meta service's entry in metaServices, from its .axe (lib/meta-service.js).
 const { metaServiceFromAxe } = require('./lib/meta-service');
 const { servicesWithCapability, hasScrobblerConnected: hasScrobblerConnectedTo } = require('./lib/ai-services');
-const { PROVIDER_LABEL, getPlaylistMirrorTargets } = require('./lib/playlist-mirrors');
+const { PROVIDER_LABEL, getPlaylistMirrorTargets, stopSyncingTargets, unselectTargets } = require('./lib/playlist-mirrors');
 // A playlist's own cover in XSPF (#1410): read from a document's playlist-level
 // <image> only when it's a public http(s) URL, and written back out on export.
 const { playlistImageUrl, playlistImageXml, withPlaylistImage } = require('./lib/xspf-image');
@@ -3598,6 +3605,9 @@ const Parachord = () => {
   const [playlistsLoading, setPlaylistsLoading] = useState(true); // Loading state for playlists
   const [selectedPlaylist, setSelectedPlaylist] = useState(null);
   const selectedPlaylistRef = useRef(null); // Ref for accessing in callbacks without stale closures
+  // The latest navigateTo, for callbacks registered once (deletePlaylistLocally
+  // from the right-click menu listener): their own copy compares against an old activeView.
+  const navigateToRef = useRef(null);
   // The latest navigateBack and active view, for async code that outlives the
   // render it started in (a playlist lookup that fails after the view opened:
   // the click-time navigateBack would read the history from before it).
@@ -4500,7 +4510,8 @@ const Parachord = () => {
                         playlist.title,
                         playlist.description || '',
                         playlist.tracks || [],
-                        playlist.id
+                        playlist.id,
+                        copySourceFor(playlist)
                       );
                       if (result.success) {
                         playlist.syncedTo = {
@@ -4521,6 +4532,11 @@ const Parachord = () => {
                         console.log(result.linkedToExisting
                           ? `[Sync] Linked playlist "${playlist.title}" to its existing ${providerId} playlist ${result.externalId} (via ${result.linkSource}); nothing created`
                           : `[Sync] Created playlist "${playlist.title}" on ${providerId}: ${result.externalId}`);
+                      } else if (result.skipped) {
+                        // Declined on purpose (a name another playlist has, a
+                        // followed original): not a failed write, so it doesn't
+                        // count toward the breaker.
+                        createOk = true;
                       }
                     } catch (err) {
                       console.warn(`[Sync] Failed to create playlist "${playlist.title}" on ${providerId}:`, err.message);
@@ -4567,7 +4583,7 @@ const Parachord = () => {
                         providerId,
                         syncInfo.externalId,
                         tracksForPush,
-                        { name: playlist.title, description: playlist.description || '' }
+                        { name: playlist.title, description: playlist.description || '', localPlaylistId: playlist.id, copySource: copySourceFor(playlist) }
                       );
                       if (pushResult?.success) {
                         playlist.syncedTo[providerId] = {
@@ -4616,31 +4632,14 @@ const Parachord = () => {
                     .filter(([, s]) => s.enabled)
                     .map(([id]) => id);
 
+                  // Only the mirrors the push loop above pushes to count (not the
+                  // source, a pending remote-deleted mirror, or a channel turned off):
+                  // one it skips never catches up, and the flag stuck on re-pushed
+                  // the playlist every sync (#1705, sync-engine/playlist-push-candidate.js).
                   for (const playlist of allPlaylists) {
-                    if (playlist.locallyModified && playlist.syncedTo) {
-                      // Exclude the source provider: we pulled from it, we
-                      // don't push to it (see the syncedFrom guard above), so
-                      // its syncedTo[].syncedAt will never catch up to
-                      // lastModified via the push loop. Keeping it in the
-                      // check would leave locallyModified stuck forever.
-                      const sourceProvider = playlist.syncedFrom?.resolver;
-                      const relevantMirrors = enabledProviders.filter(pid =>
-                        playlist.syncedTo[pid]?.externalId && pid !== sourceProvider
-                      );
-                      if (relevantMirrors.length === 0) {
-                        // No outbound mirrors — the flag has no effect, clear
-                        // it for consistency.
-                        playlist.locallyModified = false;
-                        modifiedPlaylistIds.add(playlist.id);
-                      } else {
-                        const allSynced = relevantMirrors.every(pid =>
-                          (playlist.syncedTo[pid]?.syncedAt || 0) >= (playlist.lastModified || 0)
-                        );
-                        if (allSynced) {
-                          playlist.locallyModified = false;
-                          modifiedPlaylistIds.add(playlist.id);
-                        }
-                      }
+                    if (canClearLocallyModified(playlist, { enabledProviders, channelOverride: channelOverrides[playlist.id] })) {
+                      playlist.locallyModified = false;
+                      modifiedPlaylistIds.add(playlist.id);
                     }
                   }
 
@@ -5893,6 +5892,18 @@ const Parachord = () => {
     setPlaylists(prev => prev.filter(p => p.id !== playlist.id));
     delete playlistCoverCache.current[playlist.id];
     setAllPlaylistCovers(prev => { const u = { ...prev }; delete u[playlist.id]; return u; });
+    // Deleting the playlist that's open goes back to Playlists, however it was
+    // deleted. The right-click menu's Delete and "Delete locally too" left its
+    // page open, empty. Refs, not this render's closure: the right-click
+    // listener is registered once and holds an old copy of this function.
+    if (selectedPlaylistRef.current?.id === playlist.id) {
+      setPlaylistEditMode(false);
+      setEditedPlaylistData(null);
+      setSelectedPlaylist(null);
+      setPlaylistTracks([]);
+      setPlaylistCoverArt([]);
+      navigateToRef.current?.('playlists');
+    }
   };
 
   const handleDeleteSyncedPlaylist = async (action) => {
@@ -5904,9 +5915,32 @@ const Parachord = () => {
 
     const targets = getPlaylistMirrorTargets(playlist);
 
-    // Suppress future re-sync of the source so it doesn't reimport.
-    if (playlist.syncedFrom?.resolver && playlist.syncedFrom?.externalId) {
-      await window.electron.playlists.suppressSync(playlist.syncedFrom.resolver, playlist.syncedFrom.externalId);
+    // Keep every remote it had from coming back: its source and its mirrors,
+    // and any saved link syncedTo lost (lib/playlist-mirrors.js
+    // stopSyncingTargets). Suppressing only the source let a ListenBrainz
+    // mirror return as a new playlist, since that sync imports every playlist
+    // there. Then drop its saved links, which would otherwise mark those
+    // remotes as another playlist's (remotesClaimedElsewhere, #1717).
+    const links = (await window.electron.syncLinks?.getAll?.().catch(() => ({}))) || {};
+    const stopTargets = stopSyncingTargets(playlist, links);
+    for (const t of stopTargets) {
+      await window.electron.playlists.suppressSync(t.providerId, t.externalId);
+    }
+    // And untick them in each service's sync selection: saving a service's
+    // settings lifts the suppression of every ticked id (#911), and the Sync
+    // menu's switch saves them, so a deleted Apple Music playlist left ticked
+    // came back after the next save. The ref first, so a save in the same tick
+    // can't write the old selection back.
+    const unselected = unselectTargets(resolverSyncSettingsRef.current, stopTargets);
+    if (Object.keys(unselected).length) {
+      resolverSyncSettingsRef.current = { ...resolverSyncSettingsRef.current, ...unselected };
+      setResolverSyncSettings(prev => ({ ...prev, ...unselected }));
+      for (const [providerId, next] of Object.entries(unselected)) {
+        await window.electron.syncSettings.setProvider(providerId, next).catch((err) => console.error(`[Sync] Could not untick a deleted playlist in ${providerId}'s settings:`, err));
+      }
+    }
+    for (const providerId of Object.keys(links[playlist.id] || {})) {
+      await window.electron.syncLinks.remove(playlist.id, providerId).catch(() => {});
     }
 
     // Delete from every mirror/source if requested (best-effort; surface the
@@ -5928,15 +5962,8 @@ const Parachord = () => {
       }
     }
 
+    // Leaves its page for Playlists when it's the open one.
     await deletePlaylistLocally(playlist);
-
-    // Exit edit mode and navigate back
-    setPlaylistEditMode(false);
-    setEditedPlaylistData(null);
-    setSelectedPlaylist(null);
-    setPlaylistTracks([]);
-    setPlaylistCoverArt([]);
-    navigateTo('playlists');
   };
 
   const [refreshingPlaylist, setRefreshingPlaylist] = useState(null); // Track which playlist is refreshing
@@ -6003,6 +6030,9 @@ const Parachord = () => {
   const handlePlayRef = useRef(null);
   const startSpinoffRef = useRef(null); // Ref to startSpinoff for use in protocol handler
   const getResolverConfigRef = useRef(null);
+  // A plug-in's own settings save (this.host.saveConfig, #1727), for the
+  // loader's supplier, which is built once.
+  const savePluginConfigPatchRef = useRef(null);
   // Friend function refs (for use in early useEffects before functions are defined)
   const navigateToFriendRef = useRef(null);
   const followListenerRef = useRef(null);
@@ -7394,11 +7424,20 @@ const Parachord = () => {
   // Each plug-in's library in the Collection (#1515 step 2): shown, never
   // saved. The feeds go up to pluginLibraryFeeds, declared above the
   // Collection's memos (they run before the plug-ins are known).
+  // A plug-in's sign-in for its library (#1725): its status reply's verdict
+  // (PluginSetup.signedInMap, the same reading the setup marks use), and
+  // signed out where a play it refused said so. No entry where neither knows.
+  const pluginLibrarySignedIn = useMemo(() => {
+    const out = PluginSetup.signedInMap({}, pluginStatuses);
+    for (const id of pluginsSignedOut || []) out[id] = false;
+    return out;
+  }, [pluginStatuses, pluginsSignedOut]);
   usePluginLibraries({
     loadedResolvers,
     activeResolvers,
     libraryOffResolvers,
     metaServiceConfigs,
+    signedIn: pluginLibrarySignedIn,
     getResolverConfigRef,
     onFeeds: setPluginLibraryFeeds,
   });
@@ -8605,7 +8644,11 @@ const Parachord = () => {
       // this supplier (the plug-in host contract, #1561): the core plus the
       // bridges its manifest declares.
       resolverLoader.current = new ResolverLoader({
-        host: desktopPluginHostSupplier(window, (id) => (getResolverConfigRef.current ? getResolverConfigRef.current(id) : {})),
+        host: desktopPluginHostSupplier(
+          window,
+          (id) => (getResolverConfigRef.current ? getResolverConfigRef.current(id) : {}),
+          (id, patch) => (savePluginConfigPatchRef.current ? savePluginConfigPatchRef.current(id, patch) : Promise.reject(new Error('Settings aren’t ready yet')))
+        ),
       });
 
       // Kick off all independent IPC calls in parallel
@@ -10031,7 +10074,8 @@ const Parachord = () => {
                     playlist.title,
                     playlist.description || '',
                     playlist.tracks || [],
-                    playlist.id
+                    playlist.id,
+                    copySourceFor(playlist)
                   );
                   if (createResult.success) {
                     playlist.syncedTo = {
@@ -10048,6 +10092,10 @@ const Parachord = () => {
                     Object.assign(playlist, recordPushToSource(playlist, providerId, { externalId: createResult.externalId, snapshotId: createResult.snapshotId, tracks: playlist.tracks || [], now: Date.now() }));
                     playlistsChanged = true;
                     modifiedPlaylistIds.add(playlist.id);
+                    createOk = true;
+                  } else if (createResult.skipped) {
+                    // Declined on purpose, not a failed write (lockstep with
+                    // the background loop).
                     createOk = true;
                   }
                 } catch (err) {
@@ -10091,7 +10139,7 @@ const Parachord = () => {
                     providerId,
                     syncInfo.externalId,
                     tracksForPush,
-                    { name: playlist.title, description: playlist.description || '' }
+                    { name: playlist.title, description: playlist.description || '', localPlaylistId: playlist.id, copySource: copySourceFor(playlist) }
                   );
                   if (pushResult?.success) {
                     playlist.syncedTo[providerId] = {
@@ -10127,33 +10175,17 @@ const Parachord = () => {
               }
             }
 
-            // Reset locallyModified when every outbound mirror is up to date.
-            // Mirrors the background loop's clear logic (L5916+): relevantMirrors
-            // excludes the source provider since we never push to it, so its
-            // syncedAt never advances via the push loop.
+            // Reset locallyModified when every mirror the loop pushes to is up
+            // to date: the same rule as the background loop (#1705).
             if (playlistsChanged) {
               const enabledProviders = Object.entries(resolverSyncSettingsRef.current)
                 .filter(([, s]) => s.enabled)
                 .map(([id]) => id);
 
               for (const playlist of allPlaylists) {
-                if (playlist.locallyModified && playlist.syncedTo) {
-                  const sourceProvider = playlist.syncedFrom?.resolver;
-                  const relevantMirrors = enabledProviders.filter(pid =>
-                    playlist.syncedTo[pid]?.externalId && pid !== sourceProvider
-                  );
-                  if (relevantMirrors.length === 0) {
-                    playlist.locallyModified = false;
-                    modifiedPlaylistIds.add(playlist.id);
-                  } else {
-                    const allSynced = relevantMirrors.every(pid =>
-                      (playlist.syncedTo[pid]?.syncedAt || 0) >= (playlist.lastModified || 0)
-                    );
-                    if (allSynced) {
-                      playlist.locallyModified = false;
-                      modifiedPlaylistIds.add(playlist.id);
-                    }
-                  }
+                if (canClearLocallyModified(playlist, { enabledProviders, channelOverride: channelOverrides[playlist.id] })) {
+                  playlist.locallyModified = false;
+                  modifiedPlaylistIds.add(playlist.id);
                 }
               }
 
@@ -10756,12 +10788,7 @@ const Parachord = () => {
       // Use the shared helper so a hosted XSPF is removed from BOTH stores
       // (else the load+merge re-imports it).
       const target = (playlistsRef.current || []).find(p => p.id === playlistId) || { id: playlistId };
-      await deletePlaylistLocally(target);
-      if (selectedPlaylistRef.current?.id === playlistId) {
-        setSelectedPlaylist(null);
-        setPlaylistTracks([]);
-        navigateTo('playlists');
-      }
+      await deletePlaylistLocally(target); // leaves its page when it's the open one
       return { success: true };
     }
   });
@@ -31682,7 +31709,11 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
   const getPlaylistCovers = async (playlistId, tracks) => {
     // Check cache first - only use cache if we have all 4 covers
     const cached = playlistCoverCache.current[playlistId];
-    if (cached && cached.covers.length >= 4 && Date.now() - cached.timestamp < CACHE_TTL.playlistCover) {
+    // Not one built before the tracks last changed (a pull's new tracks too,
+    // lib/playlist-cover-queue.js coverIsStale): Daily Brew kept yesterday's
+    // mosaic. The playlist comes from the ref, so every caller gets this.
+    const stale = coverIsStale(cached, (playlistsRef.current || []).find(p => p.id === playlistId));
+    if (cached && !stale && cached.covers.length >= 4 && Date.now() - cached.timestamp < CACHE_TTL.playlistCover) {
       return cached.covers;
     }
     // If cache has fewer than 4 covers, always try to get more - artist images may be
@@ -32019,6 +32050,7 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
       }
     }
   };
+  navigateToRef.current = navigateTo;
 
   // Build a parachord:// deep link for the current page and tab
   const getParachordLink = () => {
@@ -34082,6 +34114,28 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
     }
   };
 
+  // A plug-in saving its own settings (this.host.saveConfig, #1727): its
+  // patch merged into what's STORED for it, read fresh (a plug-in calls this
+  // from async work, so never this render's copy), by the loader's one rule
+  // (ResolverLoader.mergeConfigPatch). Never the effective config that
+  // getResolverConfig answers, which can hold keys the app adds. The next
+  // getConfig reads the saved settings.
+  const savePluginConfigPatch = async (pluginId, patch) => {
+    if (!window.electron?.store) throw new Error('Settings can’t be saved here');
+    const stored = (await window.electron.store.get('meta_service_configs')) || {};
+    const entry = ResolverLoader.mergeConfigPatch(stored[pluginId], patch);
+    await window.electron.store.set('meta_service_configs', { ...stored, [pluginId]: entry });
+    // The ref the plug-in's effective config is built from, at once: its
+    // effect fills it only after the next render, so a status read right
+    // after a sign-in or a sign-out (what both do next) rebuilt and cached
+    // the old config.
+    metaServiceConfigsRef.current = { ...metaServiceConfigsRef.current, [pluginId]: entry };
+    setMetaServiceConfigs(prev => ({ ...prev, [pluginId]: entry }));
+    delete resolverConfigCache.current[pluginId];
+    return entry;
+  };
+  savePluginConfigPatchRef.current = savePluginConfigPatch;
+
   const clearMetaServiceConfig = async (serviceId) => {
     const newConfigs = { ...metaServiceConfigs };
     delete newConfigs[serviceId];
@@ -34818,11 +34872,117 @@ useEffect(() => {
     showToast(updatedPlaylist.localOnly ? 'Playlist set to local only' : 'Playlist will sync to services');
   };
 
+  // Duplicate playlists, one copy from each service (#1716): the pairs come
+  // from the source rule (sync-engine/playlist-twins.js). The copy's page
+  // shows a notice, the Playlists page a count with Review, and Merge
+  // keeps the source: the copy is removed here (nothing on any service), its
+  // remote becomes the source's mirror unless it already is, and the songs
+  // only in the copy are added first if the person chooses. It waits while
+  // either has unsent edits. Keep both is remembered per pair.
+  const [twinSyncProviders, setTwinSyncProviders] = useState([]);
+  const [twinsKeptBoth, setTwinsKeptBoth] = useState([]);
+  const [twinDialogKey, setTwinDialogKey] = useState(null);
+  const [twinBusy, setTwinBusy] = useState(false);
+  const [twinsReviewOpen, setTwinsReviewOpen] = useState(false);
+  useEffect(() => {
+    let live = true;
+    syncProviderList().then((list) => { if (live) setTwinSyncProviders(list || []); });
+    Promise.resolve(window.electron?.store?.get('playlist_twins_kept_both'))
+      .then((kept) => { if (live && Array.isArray(kept)) setTwinsKeptBoth(kept); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, []);
+  const playlistsById = useMemo(() => new Map((playlists || []).map(p => [p.id, p])), [playlists]);
+  const playlistTwins = useMemo(
+    () => findPlaylistTwins(playlists, twinSyncProviders, { keptBoth: twinsKeptBoth }),
+    [playlists, twinSyncProviders, twinsKeptBoth]
+  );
+  // A sync service's own name (sync:get-providers), else its plug-in's: the
+  // sync providers aren't plug-ins, so pluginName alone read "Listenbrainz"
+  // until one was installed.
+  const twinServiceName = (id) => twinSyncProviders.find(p => p.id === id)?.displayName || pluginName(id);
+  const twinViewOf = (twin) => {
+    if (!twin) return null;
+    const keep = playlistsById.get(twin.keepId);
+    const drop = playlistsById.get(twin.dropId);
+    return twinView(twin, playlistsById, twinServiceName, keep && drop ? tracksOnlyIn(drop.tracks, keep.tracks) : []);
+  };
+  const selectedTwin = useMemo(
+    () => (selectedPlaylist ? playlistTwins.find(t => t.dropId === selectedPlaylist.id) || null : null),
+    [playlistTwins, selectedPlaylist?.id]
+  );
+  const selectedTwinView = useMemo(() => twinViewOf(selectedTwin), [selectedTwin, playlistsById, twinSyncProviders]);
+  const twinDialogTwin = twinDialogKey ? playlistTwins.find(t => t.key === twinDialogKey) || null : null;
+  const twinDialogView = useMemo(() => twinViewOf(twinDialogTwin), [twinDialogTwin, playlistsById, twinSyncProviders]);
+  const twinsReviewRows = useMemo(() => playlistTwins
+    .map((t) => { const v = twinView(t, playlistsById, twinServiceName); return v ? { key: t.key, dropId: t.dropId, ...v.row } : null; })
+    .filter(Boolean), [playlistTwins, playlistsById, twinSyncProviders]);
+  const twinsNotice = useMemo(() => twinsSummary(twinsReviewRows.length), [twinsReviewRows.length]);
+
+  const keepTwinBoth = async (twin) => {
+    if (!twin) return;
+    const next = [...new Set([...twinsKeptBoth, twin.key])];
+    setTwinsKeptBoth(next);
+    try {
+      await window.electron.store.set('playlist_twins_kept_both', next);
+    } catch (err) {
+      console.error('[Twins] Could not save Keep both:', err);
+    }
+  };
+  const keepSelectedTwinBoth = () => keepTwinBoth(selectedTwin);
+  const openSelectedTwinDialog = () => { if (selectedTwin) setTwinDialogKey(selectedTwin.key); };
+  const closeTwinDialog = () => { if (!twinBusy) setTwinDialogKey(null); };
+  const openTwinsReview = () => setTwinsReviewOpen(true);
+  const closeTwinsReview = () => setTwinsReviewOpen(false);
+  const openTwinFromReview = (dropId) => { setTwinsReviewOpen(false); loadPlaylist(dropId); };
+
+  const keepTwinAsOne = async (addExtras) => {
+    const twin = twinDialogTwin;
+    const keep = twin && playlistsById.get(twin.keepId);
+    const drop = twin && playlistsById.get(twin.dropId);
+    if (!twin || !keep || !drop || keep.locallyModified || drop.locallyModified) {
+      setTwinDialogKey(null);
+      return;
+    }
+    setTwinBusy(true);
+    try {
+      // The source's record as Merge saves it (sync-engine/playlist-twins.js):
+      // songs added are an edit; linking the copy's remote is not.
+      const extras = addExtras ? tracksOnlyIn(drop.tracks, keep.tracks) : [];
+      const updated = mergedPlaylist(keep, drop, twin, { extras });
+      if (twin.shape !== 'shared-remote') {
+        await window.electron.syncLinks.set(keep.id, twin.providerId, twin.externalId);
+      }
+      // The copy's own links go with it, so no name match reads its remotes as taken (#1717).
+      const links = (await window.electron.syncLinks.getAll().catch(() => ({}))) || {};
+      for (const providerId of new Set([...Object.keys(links[drop.id] || {}), ...Object.keys(drop.syncedTo || {})])) {
+        await window.electron.syncLinks.remove(drop.id, providerId).catch(() => {});
+      }
+      if (updated !== keep) {
+        setPlaylists(prev => prev.map(p => (p.id === updated.id ? updated : p)));
+        await savePlaylistToStore(updated);
+      }
+      const wasOpen = selectedPlaylist?.id === drop.id;
+      await deletePlaylistLocally(drop);
+      setTwinDialogKey(null);
+      if (wasOpen) loadPlaylist(updated.id);
+      showToast(`Merged into “${keep.title}”`, 'success');
+    } catch (err) {
+      console.error('[Twins] Merge failed:', err);
+      showToast(errorText(err, 'Couldn’t merge these playlists. Try again after the next sync.'), 'error');
+    } finally {
+      setTwinBusy(false);
+    }
+  };
+  const twinDialogHandlers = useStableHandlers({ keepTwinAsOne, closeTwinDialog });
+  const twinsReviewHandlers = useStableHandlers({ openTwinFromReview, closeTwinsReview });
+
   const playlistViewPageHandlers = useStableHandlers({
     addToQueue, copyParachordLink, deletePlaylistLocally, fetchArtistData,
     getPlaylistMirrorTargets, handleExportPlaylist, handlePlay, handlePlaylistDragEnd,
     linkUpdateMode, markPlaylistAsLocallyModified, moveInEditedPlaylist, navigateTo,
     refreshHostedPlaylist, savePlaylistToStore, saveServicePlaylist, setPlaylistUpdateMode, setQueueWithContext,
+    keepSelectedTwinBoth, openSelectedTwinDialog,
     showConfirmDialog, openPluginSettings, setPlaylistLocalOnly, startPlaylistSync, stopPlaylistSync,
   });
 
@@ -35346,6 +35506,7 @@ useEffect(() => {
   // match PLAYLISTS_PAGE_HANDLERS in playlists-page.js).
   const playlistsPageHandlers = useStableHandlers({
     copyParachordLink, handlePlaylistDrop, linkUpdateMode, loadPlaylist, playlistCardActions, playlistCardDrag, playlistTracksWithIds, refreshHostedPlaylist,
+    openTwinsReview,
   });
 
   // Stable function props for the memo'd PluginSettingsDialog (keys must
@@ -35798,7 +35959,7 @@ useEffect(() => {
 
       // Main content area - Playlist Page (new design matching album page layout)
       : activeView === 'playlist-view' && selectedPlaylist ? React.createElement(PlaylistViewPage, {
-          activeResolvers: playbackResolvers, allPlaylistCovers, allResolvers, currentTrack, draggedPlaylistTrack, editedPlaylistData, emptyPlaylistId, handlePlaylistTracksScrollRef, isPlaying, nwayEngineMode, playbackContext, playlistSyncInfo, playlistCoverArt, playlistDropTarget, playlistEditMode, playlistObserverRef, playlistScrollContainerReady, playlistScrollContainerRef, playlistTrackRowRefs, playlistTracks, playlistTracksScrollRef, publishCollectionSmartLink, refreshingPlaylist, resolverOrder, selectedPlaylist, setAddToPlaylistPanel, setDraggedPlaylistTrack, setDraggingTrackForPlaylist, setEditedPlaylistData, setPlaylistCoverArt, setPlaylistDropTarget, setPlaylistEditMode, setPlaylistScrollContainerReady, setPlaylistTracks, setPlaylists, setRefreshingPlaylist, setSelectedPlaylist, setSelectedPlaylistsForAdd, setSyncDeleteDialog, setTrackLoading, showToast, trackSources, lookingSources,
+          activeResolvers: playbackResolvers, allPlaylistCovers, allResolvers, currentTrack, draggedPlaylistTrack, editedPlaylistData, emptyPlaylistId, handlePlaylistTracksScrollRef, isPlaying, nwayEngineMode, playbackContext, playlistSyncInfo, playlistCoverArt, playlistDropTarget, playlistEditMode, playlistObserverRef, playlistScrollContainerReady, playlistScrollContainerRef, playlistTrackRowRefs, playlistTracks, playlistTracksScrollRef, publishCollectionSmartLink, refreshingPlaylist, resolverOrder, selectedPlaylist, twinNotice: selectedTwinView, setAddToPlaylistPanel, setDraggedPlaylistTrack, setDraggingTrackForPlaylist, setEditedPlaylistData, setPlaylistCoverArt, setPlaylistDropTarget, setPlaylistEditMode, setPlaylistScrollContainerReady, setPlaylistTracks, setPlaylists, setRefreshingPlaylist, setSelectedPlaylist, setSelectedPlaylistsForAdd, setSyncDeleteDialog, setTrackLoading, showToast, trackSources, lookingSources,
           ...playlistViewPageHandlers
         })
 
@@ -35826,6 +35987,7 @@ useEffect(() => {
         setRefreshingPlaylist,
         setShowUrlImportDialog,
         sortPlaylists,
+        twinsNotice,
         ...playlistsPageHandlers
       })
 
@@ -36567,6 +36729,15 @@ useEffect(() => {
     // Synced Playlist Delete Dialog
     // The standard dialog (components/modal.js). Three choices: the
     // destructive one is red, the safe one primary, Cancel secondary.
+    /* Duplicate playlists (#1716, components/playlist-twins.js). */
+    twinDialogView && React.createElement(PlaylistTwinDialog, {
+      view: twinDialogView, busy: twinBusy,
+      onKeep: twinDialogHandlers.keepTwinAsOne, onClose: twinDialogHandlers.closeTwinDialog,
+    }),
+    twinsReviewOpen && React.createElement(PlaylistTwinsReview, {
+      rows: twinsReviewRows,
+      onOpen: twinsReviewHandlers.openTwinFromReview, onClose: twinsReviewHandlers.closeTwinsReview,
+    }),
     /* SyncDeleteDialog (components/sync-delete-dialog.js), a memo'd dialog. */ syncDeleteDialog.show && React.createElement(SyncDeleteDialog, {
       setSyncDeleteDialog,
       syncDeleteDialog,

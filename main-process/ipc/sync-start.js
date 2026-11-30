@@ -28,6 +28,10 @@ const { keepDroppedLinks } = require('../../sync-engine/playlist-save-guard');
 const { remoteUpdateAction, hasRealLocalEdits, applyPulledTracks, keepEditsMadeDuringPull, tracksFingerprint, seedTracksFingerprint } = require('../../sync-engine/auto-pull');
 const { stableCreatedAt } = require('../../sync-engine/created-at');
 const { planPlaylistCycle } = require('../../sync-engine/playlist-cycle');
+const { findCopyOwner, copiesToMark } = require('../../sync-engine/playlist-copies');
+
+// The most copies sync:start marks with their source in one sync (#1707).
+const MARK_COPIES_PER_SYNC = 10;
 
 function registerSyncStartIpc({
   ipcMain,
@@ -38,6 +42,7 @@ function registerSyncStartIpc({
   getGeneratedMusicKitToken,
   writeCollectionAtomic,
   getSyncLinks,
+  setSyncLink = () => {},
   legacyPlaylistSyncEnabled,
   getChannelOverride,
 }) {
@@ -502,7 +507,40 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
           // and older playlists that may have been synced before the syncedFrom/syncedTo structure
           const localPlaylist = findLocalFor(remotePlaylist, currentPlaylists);
 
-          if (!localPlaylist) {
+          // A copy of a playlist we have from another service (the source
+          // rule: its marker, or a source you don't own, or the service
+          // order) is linked to it as a mirror rather than imported as a
+          // second playlist. Another client made it, so this device has no
+          // link for it (#1707, sync-engine/playlist-copies.js).
+          const copyOwner = localPlaylist ? null : findCopyOwner(remotePlaylist, providerId, currentPlaylists, SyncEngine.getAllProviders());
+          // A copy of a playlist whose Sync menu leaves this service out is
+          // neither linked (the person turned that mirror off) nor imported
+          // (it would be a second copy of a playlist they have). The import
+          // filter above checks only the would-be id, not the owner's (#1713;
+          // mobile skips it the same way).
+          const ownerOverride = copyOwner ? getChannelOverride(copyOwner.id) : null;
+          if (copyOwner && Array.isArray(ownerOverride) && !ownerOverride.includes(providerId)) {
+            console.log(`[Sync] ${providerId} "${remotePlaylist.name}" is a copy of "${copyOwner.title}", whose channels leave ${providerId} out; skipped`);
+          } else if (copyOwner) {
+            const ownerIdx = currentPlaylists.findIndex(p => p.id === copyOwner.id);
+            currentPlaylists[ownerIdx] = {
+              ...copyOwner,
+              syncedTo: {
+                ...(copyOwner.syncedTo || {}),
+                [providerId]: {
+                  externalId: remotePlaylist.externalId,
+                  snapshotId: remotePlaylist.snapshotId || null,
+                  syncedAt: Date.now(),
+                  unresolvedTracks: [],
+                  pendingAction: null,
+                },
+              },
+            };
+            setSyncLink(copyOwner.id, providerId, remotePlaylist.externalId);
+            importLinkByExternalId.set(remotePlaylist.externalId, copyOwner.id);
+            playlistsUpdated++;
+            console.log(`[Sync] ${providerId} "${remotePlaylist.name}" is a copy of "${copyOwner.title}" (from ${copyOwner.syncedFrom.resolver}); linked as its mirror instead of imported`);
+          } else if (!localPlaylist) {
             // New playlist - fetch tracks and add
             console.log(`[Sync] Importing playlist: ${remotePlaylist.name}`);
             const tracks = await provider.fetchPlaylistTracks(remotePlaylist.externalId, token, null, refreshToken);
@@ -848,6 +886,32 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
           console.error(`[Sync] Failed to sync playlist "${remotePlaylist.name}": ${playlistError.message}`);
           // Continue with remaining playlists instead of aborting the entire sync
         }
+      }
+
+      // Mark the copies this provider holds with the source they came from
+      // (#1707 step 3): desktop made them, so its links are their history, and
+      // the marker lets another client read it instead of guessing. Description
+      // only, at most MARK_COPIES_PER_SYNC a sync so a first run doesn't burst.
+      // A copy whose description can't change (Apple Music) is only logged when
+      // the source rule would read it the other way.
+      if (provider.updatePlaylistDetails) {
+        const { mark, disagree } = copiesToMark(currentPlaylists, remotePlaylists, providerId, SyncEngine.getAllProviders(), {
+          channelOverrideFor: (id) => getChannelOverride(id),
+        });
+        for (const { local } of disagree) {
+          console.warn(`[Sync] ${providerId} copy of "${local.title}" can't be marked, and another client would take it for the source over ${local.syncedFrom.resolver}`);
+        }
+        let marked = 0;
+        for (const { local, remote, description } of mark.slice(0, MARK_COPIES_PER_SYNC)) {
+          if (isCancelled()) break;
+          try {
+            await provider.updatePlaylistDetails(remote.externalId, { name: remote.name, description }, token);
+            marked++;
+          } catch (err) {
+            console.warn(`[Sync] Couldn't mark the ${providerId} copy of "${local.title}" with its source: ${err.message}`);
+          }
+        }
+        if (mark.length) console.log(`[Sync] ${providerId}: marked ${marked} of ${mark.length} copies with their source${mark.length > MARK_COPIES_PER_SYNC ? ' (the rest next sync)' : ''}`);
       }
 
       // Playlists whose source is missing from the provider's list: one made in

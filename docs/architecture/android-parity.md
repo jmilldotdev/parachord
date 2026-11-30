@@ -53,13 +53,18 @@ for (playlist in localPlaylists) {
     }
 }
 
-// After the loop, clear locallyModified when every outbound mirror is
-// up to date. Exclude the source provider — we don't push to it.
+// After the loop, clear locallyModified when every mirror the loop pushes
+// to is up to date. Leave out every mirror the loop skips: the source
+// provider, a mirror with a pendingAction, one the channel override
+// excludes (desktop: canClearLocallyModified, parachord#1705).
 for (playlist in localPlaylists) {
     if (!playlist.locallyModified || playlist.syncedTo == null) continue
     val sourceProvider = playlist.syncedFrom?.resolver
     val relevantMirrors = enabledProviders.filter { pid ->
-        playlist.syncedTo[pid]?.externalId != null && pid != sourceProvider
+        val mirror = playlist.syncedTo[pid]
+        mirror?.externalId != null && pid != sourceProvider
+            && mirror.pendingAction == null
+            && !channelOverrideExcludes(channelOverrides[playlist.id], pid)
     }
     if (relevantMirrors.isEmpty()) {
         playlist.locallyModified = false
@@ -104,7 +109,7 @@ Clobbering the cross-provider `syncedFrom` orphans the local from its real pull 
 
 3. **Push-loop `syncedFrom` guard must be provider-scoped** (see above — `syncedFrom?.resolver == providerId`, not blanket).
 
-4. **Post-push clear logic filters to `relevantMirrors` excluding the source provider** (see the Kotlin snippet above).
+4. **Post-push clear logic counts only the mirrors the push loop pushes to**: not the source provider, not a mirror the loop skips (a pending action, a channel the override excludes). See the Kotlin snippet above. A skipped mirror never catches up, so counting it re-pushes the playlist every sync (parachord#1705).
 
 **Auto-pull (2026-11).** Desktop now pulls a changed import on its own, as Android always has (see "Auto-pull" in [sync.md](sync.md)). Desktop records `syncedFrom.tracksFingerprint` to tell local edits apart (the playlist record never travels between clients) and keeps a conflict for the person to settle where Android uses last write wins. Android's empty-answer guard in `pullPlaylist` is mirrored in `applyPulledTracks`. Android can still forget an edit and pull over it; see "Android Parity Requirements (playlist sync links)" below.
 
@@ -384,6 +389,22 @@ Not at parity (Parachord/parachord-mobile#693):
 - Conflicts: Android uses last write wins, desktop asks. A product decision; the ticket lays out both.
 - Covers: Android keeps its generated mosaic over the service's cover and takes Spotify's generated mosaic as a cover; desktop does the reverse (Parachord/parachord-mobile#676).
 
+
+### Android Parity Requirements (playlist source rule)
+
+Agreed in parachord#1707, with the mobile half in Parachord/parachord-mobile#884. Desktop's `sync-engine/playlist-source-rule.js` decides which copy of a playlist is the source, from what every client sees on the services: a Parachord marker, then ownership, then the providers' `sourceRank`. The rule and the marker format are in "Which copy is the source" in [sync.md](sync.md).
+
+Mobile must mirror:
+
+- **The function**, in `commonMain`, run against desktop's `tests/fixtures/playlist-source-rule-cases.json`. Copy the file; don't paraphrase it.
+- **The ranks:** Spotify 1, Apple Music 2, ListenBrainz 3; a provider with none comes after, then by id.
+- **The marker's exact text**, written and parsed alike, HTML-unescaped on the way in.
+- **The name key:** `name.trim().lowercase()`.
+- **The marker on every copy it creates**, from `copyDescription` (`sync-engine/playlist-copies.js`): the source's sync provider and its link; for a playlist imported from a plug-in's link (Plex, Subsonic) with no sync-provider source, the plug-in's manifest `name` and its `sourceUrl` only when that is an `http(s)` link (`src/renderer/lib/copy-source.js`, #1710). A sync-provider source always wins.
+- **A pulled copy is linked, not imported** (`findCopyOwner`): one unlinked remote you own that the rule calls a copy of exactly one local playlist becomes that playlist's mirror. When the playlist's channel override leaves the service out, the copy is neither linked nor imported (#1713; mobile#890).
+- **Desktop marks; it doesn't swap.** Desktop created every mirror it holds, so instead of flipping a source by the service order it writes the marker into its existing Spotify and ListenBrainz copies (`copiesToMark`, at most 10 a sync, #1711). Apple Music takes a description only at creation (`playlistRules.descriptionFixedAtCreate`), so its old copies stay unmarked and a disagreement there is only logged. Mobile's repair keeps the swap, because its sources were picked by pull order.
+
+What breaks if a client drifts: the two clients keep different sources for one playlist. Each reads the other's push as a remote change, edits flow from the copy back over the original, and an add-only Apple Music copy collects whatever the wrong direction sends.
 
 ### Android Parity Requirements (plugin host bridges)
 

@@ -19,6 +19,7 @@
 
 const Icons = require('./icons');
 const { weeklySavedName } = require('../lib/weekly-saved-name');
+const { copySourceFor } = require('../lib/copy-source');
 const { StickyBar } = require('./filter-box');
 const { useReveal, ArtOverlay } = require('./card-art');
 const { PlaylistSyncLine } = require('./playlist-sync-line');
@@ -76,10 +77,15 @@ const PLAYLIST_VIEW_PAGE_HANDLERS = [
   'showConfirmDialog',
   'startPlaylistSync',
   'stopPlaylistSync',
+  'keepSelectedTwinBoth',
+  'openSelectedTwinDialog',
 ];
 
 const PlaylistViewPage = React.memo(function PlaylistViewPage(props) {
   const {
+    twinNotice,
+    keepSelectedTwinBoth,
+    openSelectedTwinDialog,
     activeResolvers,
     addToQueue,
     allPlaylistCovers,
@@ -507,8 +513,8 @@ const PlaylistViewPage = React.memo(function PlaylistViewPage(props) {
                   React.createElement(Button, { variant: 'destructive', size: 'sm', onClick: async () => {
                       // Delete locally too (remote already gone) — via the helper
                       // so a hosted XSPF is cleared from BOTH stores.
+                      // Leaves this page for Playlists (deletePlaylistLocally).
                       await deletePlaylistLocally(playlist);
-                      setSelectedPlaylist(null);
                     } }, 'Delete locally too'),
                   React.createElement(Button, { variant: 'secondary', size: 'sm', onClick: async () => {
                       // Keep local, stop syncing to this provider. Through the
@@ -567,9 +573,13 @@ const PlaylistViewPage = React.memo(function PlaylistViewPage(props) {
 
               try {
                 // Push both tracks and metadata (name, description)
+                // localPlaylistId: main adds the copy's marker to the
+                // description (sync-engine/playlist-copies.js, #1707).
                 const metadata = {
                   name: playlist.title,
-                  description: playlist.description
+                  description: playlist.description,
+                  localPlaylistId: playlist.id,
+                  copySource: copySourceFor(playlist)
                 };
                 // Matched on the service first, like the sync's own push: the
                 // push replaces the playlist there with what matched, so it
@@ -705,6 +715,20 @@ const PlaylistViewPage = React.memo(function PlaylistViewPage(props) {
               ]
             });
           })(),
+
+          // Here twice, once from each service (#1716): this is the copy of
+          // a playlist from another service. Merge… opens the dialog
+          // (components/playlist-twins.js); it waits while edits are unsent.
+          !playlistEditMode && twinNotice && React.createElement(NoticeBanner, {
+            tone: 'info',
+            icon: Icons.Copy,
+            title: twinNotice.banner.title,
+            text: twinNotice.banner.text,
+            actions: [
+              React.createElement(Button, { key: 'both', variant: 'text', size: 'sm', onClick: keepSelectedTwinBoth }, 'Keep both'),
+              React.createElement(Button, { key: 'one', variant: 'primary', size: 'sm', onClick: openSelectedTwinDialog, disabled: twinNotice.waiting }, 'Merge…'),
+            ],
+          }),
 
           // Duplicate tracks (#1635, mobile parity): later copies of a song
           // already in the playlist (lib/playlist-duplicates.js, sync's own
@@ -1039,13 +1063,8 @@ const tracksWithIds = (playlistTracks || []).map(track => ({
                       setSyncDeleteDialog({ show: true, playlist: selectedPlaylist });
                     } else {
                       if (await window.confirmAsync({ title: `Delete “${selectedPlaylist.title}”?`, message: 'This playlist will be deleted. This can’t be undone.', confirmLabel: 'Delete', destructive: true })) {
+                        // Leaves this page for Playlists (deletePlaylistLocally).
                         await deletePlaylistLocally(selectedPlaylist);
-                        setPlaylistEditMode(false);
-                        setEditedPlaylistData(null);
-                        setSelectedPlaylist(null);
-                        setPlaylistTracks([]);
-                        setPlaylistCoverArt([]);
-                        navigateTo('playlists');
                       }
                     }
                   },
