@@ -17,6 +17,8 @@
 // IMPORTANT: this block runs BEFORE any other code can call console.log,
 // so every subsequent console call is captured. Don't move it.
 (() => {
+  // Credentials out of what's copied (main-process/secret-redaction.js, #1737).
+  const { redactSecrets } = require('../../main-process/secret-redaction');
   const MAX_ENTRIES = 2000;
   const buffer = [];
   // Snapshot the originals BEFORE we overwrite them. Order matters: any
@@ -71,7 +73,10 @@
       ``.padEnd(60, '-'),
       ``,
     ].join('\n');
-    const text = header + lines.join('\n');
+    // Redacted as it's copied (#1737): this is what goes into bug reports,
+    // and log lines can hold a URL with a key or token in it. Done here, not
+    // per call, so logging costs nothing extra.
+    const text = redactSecrets(header + lines.join('\n'));
     try {
       await navigator.clipboard.writeText(text);
     } catch (err) {
@@ -81,7 +86,7 @@
   };
 
   // Expose getter (no clipboard side-effect) for in-app rendering.
-  window.getDiagnosticLog = () => buffer.slice();
+  window.getDiagnosticLog = () => buffer.map(e => ({ ...e, args: e.args.map(a => (typeof a === 'string' ? redactSecrets(a) : a)) }));
 })();
 
 const { useState, useEffect, useRef, useCallback, useMemo } = React;
@@ -1324,6 +1329,9 @@ const { claimMediaSessionActions } = require('./lib/media-session-guard');
 const { playStartPending } = require('./lib/play-state');
 const { isOtherVersion } = require('./lib/track-variants');
 const { pickTrackMatch } = require('../../sync-providers/track-match');
+// Which track a plug-in's resolve answer is: a list ranked with the shared
+// matcher, or the single track it picked itself (parachord#1258 step 1).
+const { pickResolveAnswer } = require('../../sync-providers/resolve-answer');
 // Playlist freshness stamps (tracksChangedAt, lastChangeAdded) for Home; the
 // split store stamps every local_playlists write with the same module.
 const { stampPlaylist } = require('../../playlist-freshness');
@@ -7009,7 +7017,11 @@ const Parachord = () => {
         if (hasAnswer(track, resolver)) return;
         try {
           const config = await getResolverConfig(resolver.id);
-          const result = await resolver.resolve(track.artist, track.title, track.album, config);
+          const answer = await resolver.resolve(track.artist, track.title, track.album, config);
+          const result = pickResolveAnswer(answer, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
+          if (!result && answer && !Array.isArray(answer)) {
+            console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${track.artist}"`);
+          }
           if (!result) renewStaleMiss(track, resolver);
           if (result) {
             // Score before stamping. Wrong-artist matches collapse to 0.50
@@ -7044,7 +7056,11 @@ const Parachord = () => {
           if (answeredCount(track) >= enabledResolvers.length) continue;
           try {
             const config = await getResolverConfig(resolver.id);
-            const result = await resolver.resolve(track.artist, track.title, track.album, config);
+            const answer = await resolver.resolve(track.artist, track.title, track.album, config);
+            const result = pickResolveAnswer(answer, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
+            if (!result && answer && !Array.isArray(answer)) {
+              console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${track.artist}"`);
+            }
             if (!result) renewStaleMiss(track, resolver);
             if (result) {
               const confidence = calculateConfidence(track, result);
@@ -7160,7 +7176,11 @@ const Parachord = () => {
       const resolvePromises = enabledResolvers.map(async (resolver) => {
         try {
           const config = await getResolverConfig(resolver.id);
-          const result = await resolver.resolve(trackMeta.artist, trackMeta.title, trackMeta.album, config);
+          const answer = await resolver.resolve(trackMeta.artist, trackMeta.title, trackMeta.album, config);
+          const result = pickResolveAnswer(answer, { artist: trackMeta.artist, title: trackMeta.title, album: trackMeta.album, mbid: trackMeta.mbid || trackMeta.recordingMbid, isrc: pickTrackIsrc(trackMeta) });
+          if (!result && answer && !Array.isArray(answer)) {
+            console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${trackMeta.title}" by "${trackMeta.artist}"`);
+          }
           if (result) {
             const confidence = calculateConfidence(trackMeta, result);
             if (confidence < MIN_CONFIDENCE_THRESHOLD) {
@@ -17764,7 +17784,11 @@ ${trackListXml}
 
       try {
         const config = await getResolverConfig(resolver.id);
-        const result = await resolver.resolve(track.artist, track.title, track.album, config);
+        const answer = await resolver.resolve(track.artist, track.title, track.album, config);
+        const result = pickResolveAnswer(answer, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
+        if (!result && answer && !Array.isArray(answer)) {
+          console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${track.artist}"`);
+        }
 
         if (result) {
           const confidence = calculateConfidence(track, result);
@@ -21856,7 +21880,11 @@ ${trackListXml}
 
       try {
         const config = await getResolverConfig(resolver.id);
-        const result = await resolver.resolve(artistName, track.title, track.album || null, config);
+        const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
+        const result = pickResolveAnswer(answer, { artist: artistName, title: track.title, album: track.album || null, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
+        if (!result && answer && !Array.isArray(answer)) {
+          console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${artistName}"`);
+        }
 
         if (result) {
           // Use the canonical (artistName, track.title) we asked for as the
@@ -21865,7 +21893,10 @@ ${trackListXml}
           // collapse confidence to 0.5 even when the resolver returned the
           // correct match. See L9044 hash-fix commit for the related root
           // cause that compounded this with redundant re-resolves.
-          const confidence = calculateConfidence({ artist: artistName, title: track.title }, result);
+          const confidence = calculateConfidence(
+          { artist: artistName, title: track.title, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) },
+          result,
+        );
           if (confidence < MIN_CONFIDENCE_THRESHOLD) {
             console.warn(`  ⚠️ ${resolver.name}: Rejecting "${result.title}" by "${result.artist}" — does not match "${track.title}" by "${artistName}"`);
             answered[resolver.id] = null;
@@ -22288,12 +22319,19 @@ ${trackListXml}
           if (signal?.aborted) return;
 
           console.log(`  🔎 Trying ${resolver.id}...`);
-          const result = await resolver.resolve(artistName, track.title, track.album || null, config);
+          const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
+          const result = pickResolveAnswer(answer, { artist: artistName, title: track.title, album: track.album || null, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
+          if (!result && answer && !Array.isArray(answer)) {
+            console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${artistName}"`);
+          }
 
           if (signal?.aborted) return;
 
           if (result) {
-            const confidence = calculateConfidence({ artist: artistName, title: track.title }, result);
+            const confidence = calculateConfidence(
+          { artist: artistName, title: track.title, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) },
+          result,
+        );
             if (confidence < MIN_CONFIDENCE_THRESHOLD) {
               console.warn(`  ⚠️ ${resolver.name}: Rejecting "${result.title}" by "${result.artist}" — does not match "${track.title}" by "${artistName}"`);
               // Store no-match sentinel so this resolver isn't re-queried (treats wrong-song as no-match)
@@ -22378,21 +22416,32 @@ ${trackListXml}
           console.log(`  🔎 Trying ${resolver.id}...`);
 
           let result;
+          const resolveTarget = { artist: artistName, title: track.title, album: track.album || null, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) };
 
           // A track that knows its link on this plug-in's service plays from
           // that link (lib/source-url-hint.js, routed by the registry).
-          result = await sourceFromUrlHint(track, resolver, resolverLoaderRef.current, artistName, config);
-          if (result) {
-            console.log(`  📎 Using sourceUrl hint for ${resolver.name}: ${track.sourceUrl}`);
-          } else {
-            result = await resolver.resolve(artistName, track.title, track.album || null, config);
+          const hinted = await sourceFromUrlHint(track, resolver, resolverLoaderRef.current, artistName, config);
+          if (hinted) {
+            result = pickResolveAnswer(hinted, resolveTarget);
+            if (result) console.log(`  📎 Using sourceUrl hint for ${resolver.name}: ${track.sourceUrl}`);
+            else console.warn(`  ⚠️ ${resolver.name}: Rejecting the sourceUrl hint for "${track.title}"`);
+          }
+          if (!result) {
+            const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
+            result = pickResolveAnswer(answer, resolveTarget);
+            if (!result && answer && !Array.isArray(answer)) {
+              console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${artistName}"`);
+            }
           }
 
           // Check abort before processing result
           if (signal?.aborted) return;
 
           if (result) {
-            const confidence = calculateConfidence({ artist: artistName, title: track.title }, result);
+            const confidence = calculateConfidence(
+          { artist: artistName, title: track.title, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) },
+          result,
+        );
             if (confidence < MIN_CONFIDENCE_THRESHOLD) {
               console.warn(`  ⚠️ ${resolver.name}: Rejecting "${result.title}" by "${result.artist}" — does not match "${track.title}" by "${artistName}"`);
               // An answer, so it isn't asked again (same as the other branches)
@@ -22515,15 +22564,23 @@ ${trackListXml}
         console.log(`  🔎 Trying ${resolver.id}...`);
 
         let result;
+        const resolveTarget = { artist: artistName, title: track.title, album: track.album || null, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) };
 
         // A track that knows its link on this plug-in's service (a Bandcamp
         // track scraped from a playlist page keeps its page) plays from that
         // link (lib/source-url-hint.js, routed by the registry).
-        result = await sourceFromUrlHint(track, resolver, resolverLoaderRef.current, artistName, config);
-        if (result) {
-          console.log(`  📎 Using sourceUrl hint for ${resolver.name}: ${track.sourceUrl}`);
-        } else {
-          result = await resolver.resolve(artistName, track.title, track.album || null, config);
+        const hinted = await sourceFromUrlHint(track, resolver, resolverLoaderRef.current, artistName, config);
+        if (hinted) {
+          result = pickResolveAnswer(hinted, resolveTarget);
+          if (result) console.log(`  📎 Using sourceUrl hint for ${resolver.name}: ${track.sourceUrl}`);
+          else console.warn(`  ⚠️ ${resolver.name}: Rejecting the sourceUrl hint for "${track.title}"`);
+        }
+        if (!result) {
+          const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
+          result = pickResolveAnswer(answer, resolveTarget);
+          if (!result && answer && !Array.isArray(answer)) {
+            console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${artistName}"`);
+          }
         }
 
         // Check abort before processing result
@@ -22535,21 +22592,33 @@ ${trackListXml}
           console.log(`  🚫 ${resolver.name}: Result blocklisted, searching for alternative...`);
           result = null;
 
-          // Fall back to search() to find a non-blocklisted alternative
-          if (resolver.search) {
-            try {
-              const searchResults = await resolver.search(`${artistName} ${track.title}`, config);
-              if (signal?.aborted) return;
-              if (Array.isArray(searchResults)) {
-                result = searchResults.find(r => !blockedIds.includes(getSourceId(r))) || null;
-                if (result) {
-                  console.log(`  🔄 ${resolver.name}: Found alternative via search`);
-                }
-              }
-            } catch (searchError) {
-              if (searchError.name !== 'AbortError') {
-                console.error(`  ⚠️ ${resolver.name} search fallback error:`, searchError);
-              }
+          // Find a non-blocklisted alternative, by whichever route this plug-in
+          // picks with: search() + the shared matcher, unless the plug-in picks
+          // itself (capabilities.resolvePicks — Bandcamp's streamability check,
+          // SoundCloud's uploader rule), where only its resolve() knows.
+          const alternativeTarget = {
+            artist: artistName, title: track.title, album: track.album || null,
+            mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track),
+          };
+          const pickUnblocked = (list) => pickTrackMatch(
+            (Array.isArray(list) ? list : []).filter(r => !blockedIds.includes(getSourceId(r))),
+            artistName, track.title, alternativeTarget,
+          ) || null;
+          try {
+            if (resolver.search && !resolver.capabilities?.resolvePicks) {
+              result = pickUnblocked(await resolver.search(`${artistName} ${track.title}`, config));
+            } else if (resolver.resolve) {
+              const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
+              const picked = pickResolveAnswer(answer, alternativeTarget);
+              result = picked && !blockedIds.includes(getSourceId(picked)) ? picked : pickUnblocked(answer);
+            }
+            if (signal?.aborted) return;
+            if (result) {
+              console.log(`  🔄 ${resolver.name}: Found alternative via ${resolver.capabilities?.resolvePicks ? 'resolve' : 'search'}`);
+            }
+          } catch (searchError) {
+            if (searchError.name !== 'AbortError') {
+              console.error(`  ⚠️ ${resolver.name} alternative lookup error:`, searchError);
             }
           }
         }
@@ -22559,7 +22628,10 @@ ${trackListXml}
           // asked the resolver for — not against track.artist, which can be
           // empty for synthesized release-page tracks and trigger a "doesn't
           // match itself" rejection.
-          const confidence = calculateConfidence({ artist: artistName, title: track.title }, result);
+          const confidence = calculateConfidence(
+          { artist: artistName, title: track.title, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) },
+          result,
+        );
           if (confidence < MIN_CONFIDENCE_THRESHOLD) {
             console.warn(`  ⚠️ ${resolver.name}: Rejecting "${result.title}" by "${result.artist}" — does not match "${track.title}" by "${artistName}"`);
             // Skip-attach below floor; no flush. A wrong song is an answer
@@ -24685,7 +24757,10 @@ ${trackListXml}
   };
 
   // Install resolver from marketplace
-  const handleInstallFromMarketplace = async (marketplaceResolver) => {
+  // `update`: the settings dialog's Update button. It always downloads, even a
+  // bundled plug-in that's already loaded (installing one only turns it on),
+  // and the person already chose to update, so it doesn't ask again.
+  const handleInstallFromMarketplace = async (marketplaceResolver, { update = false } = {}) => {
     const { id, name, downloadUrl, builtin } = marketplaceResolver;
 
     // Check if already installing
@@ -24699,7 +24774,7 @@ ${trackListXml}
 
     try {
       // For builtin resolvers, enable them directly if already loaded
-      if (builtin) {
+      if (builtin && !update) {
         const existing = allResolvers.find(r => r.id === id);
         if (existing) {
           // Already loaded - just enable it
@@ -24769,7 +24844,7 @@ ${trackListXml}
       // Check if already installed (content resolvers or meta-services)
       const existing = allResolvers.find(r => r.id === resolverId)
         || metaServices.find(s => s.id === resolverId);
-      if (existing) {
+      if (existing && !update) {
         const shouldOverwrite = await confirmAsync({
           title: `Update ${resolverName}?`,
           message: `Installed: ${existing.version}\nMarketplace: ${axe.manifest.version}`,
@@ -29357,7 +29432,14 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
 
       try {
         const config = await getResolverConfig(resolverId);
-        const resolved = await resolver.resolve(track.artist, track.name, null, config);
+        const answer = await resolver.resolve(track.artist, track.name, null, config);
+        const resolved = pickResolveAnswer(answer, {
+          artist: track.artist, title: track.name, album: track.album,
+          mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track),
+        });
+        if (!resolved && answer && !Array.isArray(answer)) {
+          console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.name}" by "${track.artist}"`);
+        }
 
         if (resolved) {
           // Score the result the same way the rest of the resolution paths do.
@@ -29370,7 +29452,10 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
           // confidence value). All other resolution paths (resolveTrack,
           // resolveTracksInBackground, validateCachedSources) already do
           // this; resolveFriendTrack was the odd one out.
-          const confidence = calculateConfidence({ artist: track.artist, title: track.name }, resolved);
+          const confidence = calculateConfidence(
+            { artist: track.artist, title: track.name, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) },
+            resolved,
+          );
           if (confidence < MIN_CONFIDENCE_THRESHOLD) {
             console.warn(`  ⚠️ ${resolver.name}: Rejecting friend-track match "${resolved.title}" by "${resolved.artist}" — does not match "${track.name}" by "${track.artist}"`);
             continue;
@@ -36531,6 +36616,7 @@ useEffect(() => {
     /* PluginSettingsDialog (components/plugin-settings-dialog.js), a memo'd dialog. */ selectedResolver && React.createElement(PluginSettingsDialog, {
       activeResolvers,
       allResolvers,
+      appVersion,
       audioRef,
       authServerStatus,
       collectionData,
