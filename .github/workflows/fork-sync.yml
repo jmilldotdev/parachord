@@ -29,6 +29,28 @@ jobs:
           upstream=$(gh api repos/Parachord/parachord/commits/main --jq .sha)
           if ! response=$(gh api -i --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main 2>&1); then
             printf '%s\n' "$response"
+            if grep -Eq '^HTTP/[^ ]+ 422 ' <<< "$response" && grep -Fq 'without `workflows` permission' <<< "$response"; then
+              echo "::error::The Actions token cannot merge workflow changes. Merge upstream locally (see job summary)."
+              {
+                echo '### Workflow changes require a local merge'
+                echo
+                gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...Parachord:$upstream" \
+                  --jq '.files[] | select(.filename | startswith(".github/workflows/")) | "- `\(.filename)`"' ||
+                  echo 'Could not list changes. Check the upstream diff before merging.'
+                echo
+                echo 'From a clean fork checkout with workflow write access:'
+                echo '```sh'
+                echo 'git fetch origin main'
+                echo 'git fetch upstream main'
+                echo 'git switch main'
+                echo 'git merge --ff-only origin/main'
+                echo 'git merge --no-ff upstream/main'
+                echo 'git push origin main'
+                echo 'gh workflow run fork-sync.yml -R jmilldotdev/parachord --ref main'
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
             if grep -Eq '^HTTP/[^ ]+ 409( |$)|^gh: .*\(HTTP 409\)' <<< "$response"; then
               title="Upstream sync conflict ($upstream)"
               existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --search "\"$title\" in:title" --json title --jq '.[].title')
