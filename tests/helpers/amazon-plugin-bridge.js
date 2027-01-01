@@ -100,6 +100,36 @@ function amazonSpecEnvelope(tracks) {
   };
 }
 
+// The `searchTracks` response envelope for the plug-in's structured track
+// search (searchOptions.searchFilters). Same bridge-shaped tracks as
+// amazonSpecEnvelope, mapped to the node the searchTracks field returns —
+// `artists`, `album.title`/`shortTitle`, and the spec entity's
+// contributingArtists too, so trackFromGqlEdge maps it unchanged.
+function amazonStructuredSearchEnvelope(tracks) {
+  return {
+    data: {
+      searchTracks: {
+        pageInfo: { hasNextPage: false },
+        edges: (tracks || []).map((t) => ({
+          node: {
+            __typename: 'Track',
+            id: t.asin,
+            title: t.title,
+            duration: t.duration || 0,
+            contributingArtists: { edges: [{ role: 'PRIMARY', node: { name: t.artist } }] },
+            artists: [{ id: t.artistAsin || null, name: t.artist }],
+            album: { id: t.albumAsin || null, title: t.album || 'Album', shortTitle: t.album || 'Album' },
+            images: t.albumArt
+              ? [{ url: t.albumArt, width: 500, height: 500, imageType: 'PRIMARY' }]
+              : [],
+            parentalSettings: { hasExplicitLanguage: !!t.explicit }
+          }
+        }))
+      }
+    }
+  };
+}
+
 // The album-spec SpecSearchSeeMorePage response envelope for bridge-shaped
 // albums ({ asin, name, artist, albumArt?, explicit? }) — the search spec
 // carries no releaseDate/trackCount and the response's own node url carries a
@@ -148,6 +178,48 @@ function amazonArtistSpecEnvelope(artists) {
       }
     }
   };
+}
+
+// ── An artist's popular songs (capabilities.artistTopTracks) ──────────────
+// One captured TopSongsPage request body — the artist page's own popular-songs
+// read (live-captured 2026-12: variables.id is the artist ASIN, firstLimit 20,
+// isAuthenticated the session's own).
+function amazonTopSongsCapture(artistAsin, { firstLimit = 20, csrfTs = '3000', echo = false, hash = 'topsongshash' } = {}) {
+  return {
+    url: 'https://gql.music.amazon.com/',
+    method: 'POST',
+    echo,
+    body: JSON.stringify({
+      operationName: 'TopSongsPage',
+      variables: { id: artistAsin, firstLimit, isAuthenticated: true },
+      extensions: { clientLibrary: { name: '@apollo/client', version: '4.1.6' }, persistedQuery: { version: 1, sha256Hash: hash } }
+    }),
+    headers: { 'x-api-key': 'amzn1.application.x', 'csrf-token': 't', 'csrf-rnd': 'r', 'csrf-ts': csrfTs, 'music-territory': 'US' }
+  };
+}
+
+// The TopSongsPage response for bridge-shaped tracks
+// ({ asin, title, artist, album, albumAsin?, albumArt?, explicit? }) — the
+// live shape is data.artist.tracks { edges[] of Track nodes, pageInfo }. Its
+// nodes carry NO duration (a search's edges do, in seconds), which is why the
+// fixture leaves it out; pageInfo(null) means the connection sent none.
+function amazonTopSongsData(tracks, pageInfo) {
+  const tracks_ = {
+    edges: tracks.map((t) => ({
+      node: {
+        __typename: 'Track',
+        id: t.asin,
+        title: t.explicit ? t.title + ' [Explicit]' : t.title,
+        contributingArtists: { edges: [{ role: 'PRIMARY', node: { name: t.artist, __typename: 'Artist' } }] },
+        album: { id: t.albumAsin || null, shortTitle: t.album || 'Album', __typename: 'Album' },
+        images: t.albumArt ? [{ url: t.albumArt, width: 1400, height: 1400, imageType: 'PRIMARY' }] : undefined,
+        parentalSettings: { hasExplicitLanguage: !!t.explicit }
+      }
+    })),
+    __typename: 'SearchTrackResults'
+  };
+  if (pageInfo) tracks_.pageInfo = pageInfo;
+  return { data: { artist: { id: 'B000ARTIST', tracks: tracks_, __typename: 'Artist' } } };
 }
 
 // Whether a capture satisfies a doneWhen record — the host's own predicate
@@ -376,6 +448,20 @@ function amazonWebSessionMock(opts = {}) {
     }),
     pageFetch: jest.fn().mockImplementation(async (id, request) => {
       if (id !== 'amazon-music') throw new Error('the plugin must drive its own session id');
+      // The structured track search (searchTracks + searchFilters) is a body
+      // with a `query` document rather than the spec search's variables; it
+      // answers from the same tracks unless a test says the field is gone.
+      let parsedBody = null;
+      try { parsedBody = JSON.parse(String((request && request.body) || '')); } catch (e) { parsedBody = null; }
+      const isStructured = !!(parsedBody && typeof parsedBody.query === 'string' && parsedBody.query.includes('searchTracks'));
+      if (isStructured) {
+        if (opts.structured === false) return { success: true, error: 'structured search unavailable' };
+        return {
+          success: true,
+          status: 200,
+          text: JSON.stringify(amazonStructuredSearchEnvelope(opts.structuredTracks || opts.tracks || []))
+        };
+      }
       if (replayOutcome.error) return { success: true, error: replayOutcome.error };
       return { success: true, status: replayOutcome.status, text: replayOutcome.text };
     }),
@@ -390,10 +476,13 @@ module.exports = {
   instantiateAmazonPlugin,
   amazonSearchCapture,
   amazonSpecEnvelope,
+  amazonStructuredSearchEnvelope,
   amazonAlbumSpecEnvelope,
   amazonArtistSpecEnvelope,
   amazonPlaylistDetailCapture,
   amazonPlaylistPage,
+  amazonTopSongsCapture,
+  amazonTopSongsData,
   amazonWebSessionMock,
   captureSatisfiesDoneWhen,
   amazonMusicHomeCapture,

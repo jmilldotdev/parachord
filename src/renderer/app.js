@@ -101,6 +101,16 @@ const isMac = window.electron?.platform === 'darwin';
 // of grinding through retries (src/renderer/lib/itunes-rate-limiter.js).
 window.iTunesRateLimiter = require('./lib/itunes-rate-limiter').createITunesRateLimiter();
 
+// The fetch a plug-in's code gets (#1810): fast-fail by default, long for the
+// methods resolver-loader.js lists (lib/plugin-fetch.js). Read through
+// window.fetch at call time; the app's own fetch is unchanged.
+{
+  const { makePluginFetch } = require('./lib/plugin-fetch');
+  const appFetch = (url, options) => window.fetch(url, options);
+  window.__parachordFetchFast = makePluginFetch(appFetch, 'fast');
+  window.__parachordFetchLong = makePluginFetch(appFetch, 'long');
+}
+
 // SSRF guard (isPublicHttpUrl), hosted-playlist fetch limits, playlist-URL
 // classification (classifyPlaylistUrl / isProviderPlaylistUrl /
 // isProviderImportedPlaylist), and buildPlaylistSavePayload live in
@@ -555,6 +565,7 @@ window.musicbrainzLimiter = window.createLimiter({
 const { mbFetchWithRetries, describeMusicBrainzError } = require('./lib/musicbrainz-fetch');
 const { transition } = require('./lib/motion');
 const { describeProviderError } = require('./lib/ai-provider-errors');
+const { mergeQueueAddCalls } = require('./lib/merge-queue-add-calls');
 const { CARD_INLINE_REGEX, wholeLineCard } = require('./lib/chat-card-syntax');
 const { chatLinkTarget } = require('./lib/chat-links');
 const { pickPlaylistCovers } = require('./lib/playlist-cover-picks');
@@ -578,6 +589,7 @@ const {
 const { carriedReleaseArt, withArchiveCover, createReleaseGroupPicks } = require('./lib/release-open');
 const { firstNonEmptyList, entriesFromMusicBrainzRelease, entriesFromCatalogRelease, pickReleaseGroup } = require('./lib/album-track-list');
 const { resolversToAskAgain, nextUnanswered } = require('./lib/unanswered-resolvers');
+const { knownSources } = require('./lib/known-sources');
 // A plug-in's cached miss holds only for the version that gave it (#1535).
 const { isMiss, newMiss, isStaleMiss } = require('./lib/cached-miss');
 const { pickRelease, orderReleaseSearchHits } = require('./lib/release-pick');
@@ -589,7 +601,7 @@ const { searchMusicBrainzArtists, searchMusicBrainzAlbums, searchMusicBrainzTrac
 const { shouldAutoRefreshHomeSuggestions } = require('./lib/home-suggestions-refresh');
 const {
   shouldLoadHomeRecommendations, shouldStampHomeRecommendationsLoad, normalizeHistoryMixes, flattenHistoryMixes,
-  historyMixCacheEntry, historyMixEntriesFor, sameHistoryMixEntries, pluginColors, mixesNeedingMosaic, withMixMosaics,
+  historyMixCacheEntry, historyMixEntriesFor, sameHistoryMixEntries, pluginColors, mixesNeedingMosaic, unsavedNeedingMosaic, withMixMosaics,
   HOME_MIX_COVER_ATTEMPTS, HOME_MIX_COVER_RETRY_MS,
   mixForContext,
 } = require('./lib/home-model');
@@ -599,7 +611,7 @@ const GettingStartedModel = require('./lib/getting-started');
 const PluginSetup = require('./lib/plugin-setup');
 const { deactivateResolver: deactivateResolverFrom } = require('./lib/deactivate-resolver');
 const { seekSpotify, spotifyPollPredatesSeek, SPOTIFY_SEEK_DEBOUNCE_MS } = require('./lib/spotify-seek');
-const { savedPluginConfig, recheckedSources, sourcesChangedOnRecheck, shuffleAllowed, SHUFFLE_UNAVAILABLE_MESSAGE, LISTEN_ALONG_FAILED_POLLS_LIMIT, listenAlongWaitDecision, resumeStartPosition, trackPositionKey, REPEAT_UNAVAILABLE_MESSAGE, nextRepeatMode, normalizeRepeatMode, repeatModeFromLoop, loopFromRepeatMode, shouldRestoreQueue, trackBehindPlaceholder } = require('./lib/playback-helpers');
+const { savedPluginConfig, recheckedSources, sourcesChangedOnRecheck, replacesSavedSource, shuffleAllowed, SHUFFLE_UNAVAILABLE_MESSAGE, LISTEN_ALONG_FAILED_POLLS_LIMIT, listenAlongWaitDecision, resumeStartPosition, trackPositionKey, REPEAT_UNAVAILABLE_MESSAGE, nextRepeatMode, normalizeRepeatMode, playbackDurationSeconds, repeatModeFromLoop, loopFromRepeatMode, handleMprisSeekControl, createMprisPositionSync, shouldRestoreQueue, trackBehindPlaceholder } = require('./lib/playback-helpers');
 const { parseFriendLink, buildFriendLink } = require('./lib/friend-link');
 const { listenBrainzCoverUrl } = require('./lib/listenbrainz-cover');
 // The host-bridge compatibility rule (#1355) — the same pure module mobile
@@ -1290,13 +1302,17 @@ window.isMusicKitAvailable = () => {
 
 // Collection track/album/artist ids (must match sync-providers/spotify.js);
 // in lib/collection-ids.js so the extracted page modules can share them.
-const { normalizeForId, generateTrackId, generateAlbumId, generateArtistId, isPlaceholderAlbum, findSavedTrack, clearPlaceholderAlbums } = require('./lib/collection-ids');
+const { normalizeForId, generateTrackId, generateAlbumId, generateArtistId, isPlaceholderAlbum, findSavedTrack, findSavedSong, savedCopies, clearPlaceholderAlbums } = require('./lib/collection-ids');
 // Loved-tracks import helpers (parachord#1071) — pure parsing/plan/
 // tombstone/cursor logic per docs/plans/2026-11-06-import-loved-tracks.md;
 // the run (runLoveImport) lives in hooks/use-loves.js.
 const LoveImport = require('./lib/love-import');
-const { pushCollection, syncedKinds } = require('./lib/collection-push');
+const { collectionChanges, applyCollectionChanges } = require('../../sync-engine/collection-changes');
+const { pushCollection, syncedKinds, CALLS: COLLECTION_CALLS, manualSyncSources, nativeIdFields, savedRowFields, immediateTargets, markPushed, serviceIdEntries } = require('./lib/collection-push');
 const { usePluginLibraries } = require('./hooks/use-plugin-libraries');
+const { useRecentContexts } = require('./hooks/use-recent-contexts');
+const { albumRunsFromListens, runsToLookUp, albumEntryFromListens } = require('./lib/listened-albums');
+const { contextKey: recentContextKey } = require('./lib/recent-contexts');
 const { pushLocalPlaylistsDefault, selectionExcludes, uncheckedIds } = require('./lib/sync-setup-defaults');
 const { createBlockedByRules, pushFailureBreaker, canClearLocallyModified } = require('../../sync-engine/playlist-push-candidate');
 // What a copy of a link-imported playlist names as its source (#1710).
@@ -1329,9 +1345,10 @@ const { claimMediaSessionActions } = require('./lib/media-session-guard');
 const { playStartPending } = require('./lib/play-state');
 const { isOtherVersion } = require('./lib/track-variants');
 const { pickTrackMatch } = require('../../sync-providers/track-match');
-// Which track a plug-in's resolve answer is: a list ranked with the shared
-// matcher, or the single track it picked itself (parachord#1258 step 1).
-const { pickResolveAnswer } = require('../../sync-providers/resolve-answer');
+// Asking a plug-in for a named track: its answer (a list, or the one track it
+// picked) ranked with the shared matcher, then the pick confirmed by the
+// plug-in (parachord#1258, #1740).
+const { pickResolveAnswer, resolveAndPick, confirmPick } = require('../../sync-providers/resolve-answer');
 // Playlist freshness stamps (tracksChangedAt, lastChangeAdded) for Home; the
 // split store stamps every local_playlists write with the same module.
 const { stampPlaylist } = require('../../playlist-freshness');
@@ -1339,7 +1356,7 @@ const { stampPlaylist } = require('../../playlist-freshness');
 // it to every record too).
 const { isCredentialCoverUrl } = require('../../plain-cover');
 const { checkSpinoffAvailable } = require('./lib/spinoff-pool');
-const { similarProviders, askEach, askInTurn, firstAnswer, mergeSimilarArtists, mergeSimilarTracks, sourcesIn } = require('./lib/similar-music');
+const { similarProviders, askEach, askInTurn, mergeSimilarArtists, mergeSimilarTracks, sourcesIn } = require('./lib/similar-music');
 const { playlistShareTarget, notSyncedSharePrompt, playlistListenbrainzMbid, lbMbidOf } = require('./lib/playlist-share');
 // A ListenBrainz user's Achordion profile (every ListenBrainz user has one).
 const achordionUserUrl = (username) => `https://achordion.xyz/user/${encodeURIComponent(username)}`;
@@ -2166,6 +2183,7 @@ const { setPluginLookup, pluginName } = require('./lib/plugin-names');
 const { withCollectionState } = require('./lib/menu-collection-state');
 const { runPlaybackControl } = require('../../tools/playback-control');
 const { runQueueAdd } = require('../../tools/queue-add');
+const { SEARCH_TOOL_DESCRIPTION, QUEUE_ADD_FINDS_TRACKS } = require('../../tools/tool-descriptions');
 const { EMBED_PLAYER_KINDS } = require('./lib/embed-players');
 // Focus rings show after keyboard use only (lib/input-modality.js).
 const { installInputModality } = require('./lib/input-modality');
@@ -2217,7 +2235,7 @@ const djTools = [
   },
   {
     name: 'search',
-    description: 'Search for tracks across all music sources. Returns a list of matching tracks.',
+    description: SEARCH_TOOL_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
@@ -2229,7 +2247,7 @@ const djTools = [
   },
   {
     name: 'queue_add',
-    description: 'Add one or more tracks to the playback queue',
+    description: `Add one or more tracks to the playback queue. ${QUEUE_ADD_FINDS_TRACKS}`,
     parameters: {
       type: 'object',
       properties: {
@@ -2760,6 +2778,7 @@ PLAYING ALBUMS vs TRACKS:
 - If user says "add album to queue": use queue_add with ALL tracks and position "last" - does NOT interrupt current playback
 - NEVER use play + queue_add together for multi-track requests — that causes the first song to play twice
 - HOW MANY TRACKS: A mix, playlist or "some songs" with no number given gets 10 tracks. If the user names a number, use exactly that number. An album gets all of its tracks.
+- MUSIC LIKE X: "Something like X", "more like X", "songs like X" or "similar to X" is a mix, so it gets 10 tracks unless the user names a number. Choose the tracks yourself, from what you know of X's sound, scene and influences. Do NOT search for X: search only looks up names, so it returns X, its remixes and its artist's best-known songs. Use different artists, at most one track by X's artist, and never two versions of one song (a remix, live or alternate version is the same song). Then queue them all with ONE queue_add call.
 - NEVER say "the album will continue playing" - you must explicitly queue each track
 
 PERSONALIZATION - CRITICAL:
@@ -2790,7 +2809,7 @@ AVAILABLE ACTIONS (use these tools):
 - queue_remove: Remove specific tracks from queue
 - queue_clear: Clear entire queue
 - control: pause, resume, skip, previous
-- search: Find tracks (returns results you can then play/queue)
+- search: Look up a track or artist by name. It never finds similar music (see MUSIC LIKE X)
 - shuffle: Enable/disable shuffle mode
 - collection_radio: Start Collection Radio - shuffles and plays all tracks from user's collection
 - block_recommendation: Block an artist/album/track from future recommendations
@@ -2813,7 +2832,7 @@ PLAYLIST MANAGEMENT:
 "PLAY" vs "ADD TO QUEUE":
 - "Play X" / "Put on X" (SINGLE track) → play tool (clears queue, starts immediately)
 - "Add X to queue" / "Queue X" → queue_add tool (adds to end, does NOT interrupt current playback)
-- "Play me 15 songs" / "Play some jazz" / any multi-track request → use ONE queue_add call with ALL tracks and position "next". This clears the old queue context and starts the new set. queue_add auto-plays the first track if nothing is playing.
+- "Play me 15 songs" / "Play some jazz" / "Give me something like X" / any multi-track request → use ONE queue_add call with ALL tracks and position "next". This clears the old queue context and starts the new set. queue_add auto-plays the first track if nothing is playing.
   CRITICAL: Do NOT also call the play tool — that causes the first song to play twice.
 - Always confirm what you did AFTER the tool executes
 
@@ -2963,22 +2982,17 @@ class AIChatService {
       iterations++;
       const calls = currentResponse.tool_calls || currentResponse.toolCalls;
 
+      // Several queue_add calls in one turn run as one. The turn recorded
+      // below lists the calls that run, so each has its answer in the
+      // history: a call with none makes the next request fail on every
+      // provider (lib/merge-queue-add-calls.js).
+      const deduplicatedCalls = mergeQueueAddCalls(calls);
+
       this.messages.push({
         role: 'assistant',
         content: currentResponse.content || '',
-        tool_calls: calls
+        tool_calls: deduplicatedCalls
       });
-
-      // Deduplicate: if model returned multiple queue_add calls, merge into one
-      const queueAddCalls = calls.filter(c => c.name === 'queue_add');
-      let deduplicatedCalls = calls;
-      if (queueAddCalls.length > 1) {
-        const mergedTracks = queueAddCalls.flatMap(c => c.arguments?.tracks || []);
-        const firstQueueAdd = queueAddCalls[0];
-        firstQueueAdd.arguments = { ...firstQueueAdd.arguments, tracks: mergedTracks };
-        deduplicatedCalls = calls.filter(c => c.name !== 'queue_add');
-        deduplicatedCalls.push(firstQueueAdd);
-      }
 
       for (const call of deduplicatedCalls) {
         // Report progress to UI
@@ -3393,6 +3407,7 @@ const Parachord = () => {
   // a track that isn't loaded yet; applied once that track is playing.
   const pendingStartPositionRef = useRef(null);
   const handleSeekRef = useRef(null); // the latest handleSeek, for the effect that applies the position
+  const mprisSeekPendingRef = useRef(false); // Set around MPRIS-initiated seeks so handleSeek skips the stale 1s MPRIS settle push
   // Playback progress is a HIGH-FREQUENCY value (updated every 100–250ms during
   // playback). Keeping it in top-level useState re-rendered the entire Parachord
   // tree on every tick (parachord#768). Instead it lives in a ref + a subscriber
@@ -3818,7 +3833,13 @@ const Parachord = () => {
     }, 100);
   }
   const queueTrackSources = (key, value, opts) => trackSourcesWriterRef.current.queue(key, value, opts);
-  // Tracks whose lookup is still asking services: { trackId: how many }. A
+  // Tracks whose lookup is still asking services:
+  // { trackId: { count, found } }, `count` how many services it asks and
+  // `found` its sources so far, only for the row to draw
+  // (lib/visible-sources.js). `found` stays out of trackSources on purpose: a
+  // play picks from what's there, so a half-finished lookup would play
+  // whichever service answered first instead of the user's first choice
+  // (#1808). A
   // row that already shows a match draws a grey placeholder per service still
   // being asked beside its icons (TrackRow, components/track-lists.js), so a
   // Spotify playlist's rows say they're still looking. Set and cleared around
@@ -3827,28 +3848,32 @@ const Parachord = () => {
   const [lookingSources, setLookingSources] = useState({});
   const lookingPendingRef = useRef(new Map());
   const lookingFlushRef = useRef(null);
-  const markLooking = (trackId, count) => {
+  const markLooking = (trackId, count, found = null) => {
     if (!trackId) return;
-    lookingPendingRef.current.set(trackId, count);
+    lookingPendingRef.current.set(trackId, count > 0 ? { count, found: found && { ...found } } : null);
     if (lookingFlushRef.current) return;
     lookingFlushRef.current = setTimeout(() => {
       lookingFlushRef.current = null;
       const batch = lookingPendingRef.current;
       lookingPendingRef.current = new Map();
+      // A finished lookup's sources land in the same render its mark goes, so
+      // its icons don't blink out and back.
+      flushTrackSources();
       setLookingSources((prev) => {
         let next = prev;
-        for (const [id, n] of batch) {
-          if ((prev[id] || 0) === (n || 0)) continue;
+        for (const [id, entry] of batch) {
+          if (!entry && !prev[id]) continue;
           if (next === prev) next = { ...prev };
-          if (n > 0) next[id] = n; else delete next[id];
+          if (entry) next[id] = entry; else delete next[id];
         }
         return next;
       });
     }, 100);
   };
-  const whileLooking = async (trackId, count, work) => {
+  const noteFound = markLooking; // one more answer in, others still to come
+  const whileLooking = async (trackId, count, work, found) => {
     if (!count) return work;
-    markLooking(trackId, count);
+    markLooking(trackId, count, found);
     try { return await work; } finally { markLooking(trackId, 0); }
   };
   const flushTrackSources = () => trackSourcesWriterRef.current.flush();
@@ -3912,7 +3937,7 @@ const Parachord = () => {
   const pollingRecoveryRef = useRef(null); // Recovery interval for when Spotify polling fails
   const isAdvancingTrackRef = useRef(false); // Re-entrancy guard for handleNext()
   const waitingForBrowserPlaybackRef = useRef(false); // True when we're waiting for browser to connect after opening external track
-  const [settingsTab, setSettingsTab] = useState('plugins'); // 'plugins' | 'general' | 'about'
+  const [settingsTab, setSettingsTab] = useState('plugins'); // 'plugins' | 'general' | 'backup' | 'about'
   const [themePref, setThemePref] = useState('system'); // 'light' | 'dark' | 'system'
   // The window's size (main-process/ui-zoom.js, #1452): Settings' Size and
   // the View menu's zoom steps; main applies and stores it.
@@ -3992,6 +4017,14 @@ const Parachord = () => {
   // main says the connection is doing.
   const [discordPresenceEnabled, setDiscordPresenceEnabled] = useState(false);
   const [discordPresenceState, setDiscordPresenceState] = useState(null);
+
+  // Linux system tray ("Close to tray"). Main owns the persisted key and reports
+  // whether the platform supports it and whether the tray icon is active so
+  // Settings › General hides the section on macOS/Windows and disables the
+  // toggle if Tray initialization failed in this Linux session.
+  const [traySupported, setTraySupported] = useState(false);
+  const [trayActive, setTrayActive] = useState(false);
+  const [closeToTray, setCloseToTray] = useState(false);
 
   // Local server port (parachord#958): the loopback server behind Spotify and
   // SoundCloud sign-in callbacks and the parachord:// HTTP bridge. Main binds
@@ -4242,16 +4275,23 @@ const Parachord = () => {
   // run.
   const backgroundSyncInFlightRef = useRef(new Set());
   const backgroundSyncCancelledRef = useRef(false);
+  // Set true from the moment a full backup restore starts until the app relaunches (#1746).
+  const restoreInProgressRef = useRef(false);
 
   // The sync providers as main describes them (sync:get-providers: id,
   // capabilities, nativeIdKey), read once. The renderer asks a provider what
   // it can do instead of naming it (#1518).
+  // syncProvidersListRef holds the list once it has arrived, so a save can
+  // put the service ids on a new row in its first write (#1814).
   const syncProvidersRef = useRef(null);
+  const syncProvidersListRef = useRef(null);
   const syncProviderList = async () => {
     if (!syncProvidersRef.current) {
       syncProvidersRef.current = (window.electron?.sync?.getProviders
         ? window.electron.sync.getProviders()
-        : Promise.resolve([])).catch(() => { syncProvidersRef.current = null; return []; });
+        : Promise.resolve([]))
+        .then(list => { syncProvidersListRef.current = list || []; return list; })
+        .catch(() => { syncProvidersRef.current = null; return []; });
     }
     return (await syncProvidersRef.current) || [];
   };
@@ -4260,15 +4300,8 @@ const Parachord = () => {
   // then create nothing on it (fail closed: a missing description must never
   // drop ListenBrainz's opt-ins and flood it). Edits to linked playlists go on.
   const syncTargetProvider = (list, providerId) => list.find(p => p.id === providerId) || null;
-  const syncProviderInfo = async (providerId) => {
-    if (!syncProvidersRef.current) {
-      syncProvidersRef.current = (window.electron?.sync?.getProviders
-        ? window.electron.sync.getProviders()
-        : Promise.resolve([])).catch(() => { syncProvidersRef.current = null; return []; });
-    }
-    const list = await syncProvidersRef.current;
-    return (list || []).find(p => p.id === providerId) || null;
-  };
+  const syncProviderInfo = async (providerId) =>
+    (await syncProviderList()).find(p => p.id === providerId) || null;
   // Push the Collection's own additions to a provider (lib/collection-push.js):
   // the kinds it syncs and its sync settings switch on, by the id it matches
   // on. True when anything was marked as pushed (the caller saves the
@@ -4291,6 +4324,7 @@ const Parachord = () => {
     const INITIAL_DELAY = 60 * 1000; // 60 seconds — let the app fully load first
 
     const runBackgroundSync = async (opts = {}) => {
+      if (restoreInProgressRef.current) return;
       // Reset cancellation state for this run. The foreground handler
       // flips this true to interrupt long-running background syncs —
       // see parachord#799 + `backgroundSyncCancelledRef` declaration.
@@ -4299,8 +4333,8 @@ const Parachord = () => {
       const currentSettings = resolverSyncSettingsRef.current;
       // Check each enabled provider
       for (const [providerId, settings] of Object.entries(currentSettings)) {
-        // Honor cancel-on-focus: skip remaining providers if the user came back.
-        if (backgroundSyncCancelledRef.current) {
+        // Honor cancel-on-focus and full backup restore.
+        if (backgroundSyncCancelledRef.current || restoreInProgressRef.current) {
           console.log('[Sync] Background sync cancelled on foreground — skipping remaining providers');
           break;
         }
@@ -4320,7 +4354,9 @@ const Parachord = () => {
               // regardless of how the sync resolves.
               backgroundSyncInFlightRef.current.add(providerId);
               let result;
+              let syncSince;
               try {
+                syncSince = collectionSaveCount();
                 result = await window.electron.sync.start(providerId, { settings });
               } finally {
                 backgroundSyncInFlightRef.current.delete(providerId);
@@ -4330,28 +4366,9 @@ const Parachord = () => {
                 break;
               }
               if (result.success) {
-                if (result.collection) {
-                  // Compare incoming collection against current state before updating UI.
-                  // If the sync result has significantly fewer tracks, the API likely
-                  // returned incomplete results (pagination timeout, rate limit).
-                  // Skip the UI update to avoid a visible flicker; the data on disk
-                  // was already saved by the sync engine with its mass-removal safeguard.
-                  const incoming = {
-                    tracks: result.collection.tracks || [],
-                    albums: result.collection.albums || [],
-                    artists: result.collection.artists || []
-                  };
-                  setCollectionData(prev => {
-                    const netLoss = (prev.tracks?.length || 0) - incoming.tracks.length;
-                    const lossRatio = prev.tracks?.length > 0 ? netLoss / prev.tracks.length : 0;
-
-                    if (netLoss > 50 && lossRatio > 0.1) {
-                      console.warn(`[Sync] Skipping UI update: sync result has ${incoming.tracks.length} tracks vs current ${prev.tracks?.length || 0} (net loss ${netLoss}, ${Math.round(lossRatio * 100)}%). Likely incomplete API response.`);
-                      return prev;
-                    }
-                    return incoming;
-                  });
-                }
+                // What the sync changed, applied to the Collection as it is
+                // now (#1816).
+                applySyncChanges(result.changes, { since: syncSince });
                 // Reload playlists to pick up what the sync pulled (and any
                 // conflict it flagged)
                 if (settings.syncPlaylists) {
@@ -4589,6 +4606,10 @@ const Parachord = () => {
                         console.warn(`[Sync] Holding the push of "${playlist.title}" to ${providerId}: ${hold.reason === 'unanswered' ? `${hold.count} track lookup(s) went unanswered` : 'the track lookup failed'}; the next sync tries again`);
                         continue;
                       }
+                      if (backgroundSyncCancelledRef.current || restoreInProgressRef.current) {
+                        console.log(`[Sync] Push loop cancelled after track resolution for ${providerId}`);
+                        break;
+                      }
                       const tracksForPush = resolveResult.resolved;
                       playlist.syncedTo[providerId].unresolvedTracks = resolveResult.unresolved;
 
@@ -4611,8 +4632,9 @@ const Parachord = () => {
                         playlistsChanged = true;
                         modifiedPlaylistIds.add(playlist.id);
                         pushOk = true;
-                      } else if (pushResult?.error === 'PLAYLIST_NOT_FOUND' || pushResult?.error?.includes('404')) {
-                        // Remote playlist was deleted
+                      } else if (pushResult?.error === 'PLAYLIST_NOT_FOUND') {
+                        // Deleted there: main checked that the service is answering and
+                        // its list doesn't have the playlist (sync-engine/dead-mirrors.js).
                         playlist.syncedTo[providerId].pendingAction = 'remote-deleted';
                         playlistsChanged = true;
                         modifiedPlaylistIds.add(playlist.id);
@@ -4620,12 +4642,6 @@ const Parachord = () => {
                         console.warn(`[Sync] Remote playlist "${playlist.title}" was deleted on ${providerId}`);
                       }
                     } catch (err) {
-                      if (err.message?.includes('404') || err.message?.includes('Not Found')) {
-                        playlist.syncedTo[providerId].pendingAction = 'remote-deleted';
-                        playlistsChanged = true;
-                        modifiedPlaylistIds.add(playlist.id);
-                        pushOk = true; // remote gone — definitive, not a rate-limit failure
-                      }
                       console.warn(`[Sync] Failed to push playlist "${playlist.title}" to ${providerId}:`, err.message);
                     }
                     if (notePushOutcome(pushOk)) break;
@@ -4696,14 +4712,16 @@ const Parachord = () => {
               }
               } // end mutex guard
 
+              if (backgroundSyncCancelledRef.current || restoreInProgressRef.current) break;
+
               // Push locally-added collection items to this provider
               try {
+                // The marks go on the Collection as it is when the push
+                // answers, not on the copy loaded here (#1816).
                 const collection = await window.electron.collection.load();
-                const collectionChanged = await pushCollectionToProvider(collection, providerId, settings);
-
-                if (collectionChanged) {
-                  await window.electron.collection.save(collection);
-                  setCollectionData(collection);
+                const loaded = structuredClone(collection);
+                if (await pushCollectionToProvider(collection, providerId, settings)) {
+                  applySyncChanges(collectionChanges(loaded, collection), { guard: false });
                 }
               } catch (err) {
                 console.warn(`[Sync] Background collection push failed for ${providerId}:`, err.message);
@@ -5528,6 +5546,34 @@ const Parachord = () => {
   const showToastRef = useRef(null);
   const showConfirmDialogRef = useRef(null);
   const saveCollectionRef = useRef(null);
+  // A library sync's changes (#1816, sync-engine/collection-changes.js),
+  // applied to the Collection as it is on screen. Main has already applied the
+  // same changes to collection.json, so this saves only when the app saved
+  // something itself since `since` (collectionSaveCount() taken when the sync
+  // started): such a save wrote the screen's copy without the sync's changes.
+  // Saving every time would rotate the three backups (#758) on every
+  // background sync, since nearly every sync moves some row's syncedAt.
+  // Anything saved while the sync ran stays: the sync never replaces the
+  // Collection. With `guard`, a result that would drop more than 50 songs and
+  // 10% of them isn't shown (likely an incomplete answer from the service).
+  // Stable, so the background sync's closure and the sync dialog can hold it.
+  const collectionSaveCountRef = useRef(0);
+  const collectionSaveCount = useCallback(() => collectionSaveCountRef.current, []);
+  const applySyncChanges = useCallback((changes, { guard = true, since } = {}) => {
+    if (!changes) return;
+    setCollectionData(prev => {
+      const { collection: next, changed } = applyCollectionChanges(prev, changes);
+      if (!changed) return prev;
+      const netLoss = (prev.tracks?.length || 0) - (next.tracks?.length || 0);
+      const lossRatio = prev.tracks?.length > 0 ? netLoss / prev.tracks.length : 0;
+      if (guard && netLoss > 50 && lossRatio > 0.1) {
+        console.warn(`[Sync] Skipping UI update: sync result has ${next.tracks.length} tracks vs current ${prev.tracks?.length || 0} (net loss ${netLoss}, ${Math.round(lossRatio * 100)}%). Likely incomplete API response.`);
+        return prev;
+      }
+      if (since == null || collectionSaveCountRef.current !== since) saveCollectionRef.current?.(next);
+      return next;
+    });
+  }, []);
   const confirmAsyncRef = useRef(null);
   const enrichTrackWithMbidRef = useRef(null);
   const fetchArtworkViaMbidRef = useRef(null);
@@ -6021,6 +6067,7 @@ const Parachord = () => {
   const keyForSpinoffDedupRef = useRef(null);
   const getArtistTopTracksRef = useRef(null);
   const findArtistTopTracksRef = useRef(null);
+  const resolveTopTracksRef = useRef(null);
   // Spinoff's similar-music lookups (lib/similar-music.js, #1539), declared
   // far below the engine hook.
   const findSimilarTracksRef = useRef(null);
@@ -6373,8 +6420,8 @@ const Parachord = () => {
   // playback_spatial drive lib/widevine-player's variant selection (Amazon
   // Music today); changes apply live to the current stream. playback_spatial
   // is the Dolby-Atmos opt-in (E-AC-3 JOC). playback_quality also sets Apple
-  // Music's MusicKit bitrate (musickit-web.js setQuality): Data saver is its
-  // standard bitrate, every other level its high one.
+  // Music's MusicKit bitrate (musickit-web.js setQuality): Low (`saver`)
+  // is its standard bitrate, every other level its high one.
   const [playbackQuality, setPlaybackQuality] = useState('max');
   const [playbackAbr, setPlaybackAbr] = useState(true);
   const [playbackSpatial, setPlaybackSpatial] = useState(false);
@@ -7023,11 +7070,7 @@ const Parachord = () => {
         if (hasAnswer(track, resolver)) return;
         try {
           const config = await getResolverConfig(resolver.id);
-          const answer = await resolver.resolve(track.artist, track.title, track.album, config);
-          const result = pickResolveAnswer(answer, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
-          if (!result && answer && !Array.isArray(answer)) {
-            console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${track.artist}"`);
-          }
+          const result = await resolveAndPick(resolver, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) }, config);
           if (!result) renewStaleMiss(track, resolver);
           if (result) {
             // Score before stamping. Wrong-artist matches collapse to 0.50
@@ -7062,11 +7105,7 @@ const Parachord = () => {
           if (answeredCount(track) >= enabledResolvers.length) continue;
           try {
             const config = await getResolverConfig(resolver.id);
-            const answer = await resolver.resolve(track.artist, track.title, track.album, config);
-            const result = pickResolveAnswer(answer, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
-            if (!result && answer && !Array.isArray(answer)) {
-              console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${track.artist}"`);
-            }
+            const result = await resolveAndPick(resolver, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) }, config);
             if (!result) renewStaleMiss(track, resolver);
             if (result) {
               const confidence = calculateConfidence(track, result);
@@ -7182,11 +7221,7 @@ const Parachord = () => {
       const resolvePromises = enabledResolvers.map(async (resolver) => {
         try {
           const config = await getResolverConfig(resolver.id);
-          const answer = await resolver.resolve(trackMeta.artist, trackMeta.title, trackMeta.album, config);
-          const result = pickResolveAnswer(answer, { artist: trackMeta.artist, title: trackMeta.title, album: trackMeta.album, mbid: trackMeta.mbid || trackMeta.recordingMbid, isrc: pickTrackIsrc(trackMeta) });
-          if (!result && answer && !Array.isArray(answer)) {
-            console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${trackMeta.title}" by "${trackMeta.artist}"`);
-          }
+          const result = await resolveAndPick(resolver, { artist: trackMeta.artist, title: trackMeta.title, album: trackMeta.album, mbid: trackMeta.mbid || trackMeta.recordingMbid, isrc: pickTrackIsrc(trackMeta) }, config);
           if (result) {
             const confidence = calculateConfidence(trackMeta, result);
             if (confidence < MIN_CONFIDENCE_THRESHOLD) {
@@ -7587,8 +7622,21 @@ const Parachord = () => {
 
     window.addEventListener('beforeunload', handleBeforeUnload);
 
+    // When Linux close-to-tray (or left-clicking the tray) hides the window,
+    // beforeunload never runs and a later tray Quit exits via app.exit(0).
+    // Flush pending source writes when the window hides so nothing is lost.
+    const unsubscribeTrayHidden = window.electron?.tray?.onWindowHidden?.(() => {
+      if (flushCollectionSourcesRef.current) {
+        flushCollectionSourcesRef.current();
+      }
+      if (flushPlaylistSourcesRef.current) {
+        flushPlaylistSourcesRef.current();
+      }
+    });
+
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      if (typeof unsubscribeTrayHidden === 'function') unsubscribeTrayHidden();
       // Flush any pending source updates on component unmount
       if (flushCollectionSourcesRef.current) {
         flushCollectionSourcesRef.current();
@@ -7925,7 +7973,7 @@ const Parachord = () => {
   if (!trackSourcesSaverRef.current) {
     trackSourcesSaverRef.current = createDebouncedSaver({
       save: () => window.electron.store.set('cache_track_sources', trackSourcesCache.current),
-      canSave: () => trackSourcesLoadedRef.current && !!window.electron?.store,
+      canSave: () => trackSourcesLoadedRef.current && !!window.electron?.store && !restoreInProgressRef.current,
       delayMs: TRACK_SOURCES_SAVE_DELAY_MS,
       maxWaitMs: TRACK_SOURCES_SAVE_MAX_WAIT_MS,
       onError: (e) => console.warn('💾 Track sources save failed (will retry):', e?.message || e)
@@ -8545,6 +8593,20 @@ const Parachord = () => {
   // For the friend poll, which runs from an interval (#1319).
   const holdNextQueueTrackRef = useRef(null);
   holdNextQueueTrackRef.current = holdNextQueueTrack;
+  const browserPlaybackActiveRef = useRef(false);
+  browserPlaybackActiveRef.current = browserPlaybackActive;
+  const isExternalPlaybackRef = useRef(false);
+  isExternalPlaybackRef.current = isExternalPlayback;
+  const trackLoadingRef = useRef(false);
+  trackLoadingRef.current = trackLoading;
+  const mprisPositionSyncRef = useRef(null);
+  if (!mprisPositionSyncRef.current) {
+    mprisPositionSyncRef.current = createMprisPositionSync({
+      pushPosition: (pos, opts) => {
+        window.electron?.mpris?.updatePosition?.(pos, opts)?.catch?.(() => {});
+      },
+    });
+  }
 
   // A restored queue resumes where it was (#1319, the mobile apps' rule). The
   // playing position is saved beside the queue every 5 s while playing and
@@ -9011,6 +9073,9 @@ const Parachord = () => {
           // The built-in pair, and the scrobbler reads its key and secret
           // from window.lastfmKeys from now on (lib/lastfm-key.js).
           window.lastfmKeys?.setBuiltin({ apiKey: config.lastfmApiKey, apiSecret: config.lastfmApiSecret });
+          // The previous built-in pair, after a key rotation: only so the
+          // Last.fm sessions made with it keep signing.
+          window.lastfmKeys?.setLegacy({ apiKey: config.lastfmLegacyApiKey, apiSecret: config.lastfmLegacyApiSecret });
           // Last.fm's and ListenBrainz's loves, as love providers over their
           // scrobblers (lib/love-providers.js, #1559). Before the init below:
           // its failed-scrobble retry can take a while, and a heart in the
@@ -9944,6 +10009,7 @@ const Parachord = () => {
     // Wizard "Sync Now" is explicit user intent — bypass the per-cycle
     // playlist staggering (parachord#800) so every selected playlist is
     // visited in this one run rather than spread over 4-5 background cycles.
+    const syncSince = collectionSaveCount();
     const result = await window.electron.sync.start(providerId, {
       settings: {
         ...settings,
@@ -9953,19 +10019,9 @@ const Parachord = () => {
     });
 
     if (result.success) {
-      // Use the collection directly from the sync result (already saved to disk)
-      // This ensures UI updates immediately with the exact data that was synced
-      if (result.collection) {
-        console.log(`[Sync] Updating UI with synced collection: ${result.collection.tracks?.length || 0} tracks, ${result.collection.albums?.length || 0} albums, ${result.collection.artists?.length || 0} artists`);
-        // Create a new object reference to ensure React detects the change
-        setCollectionData({
-          tracks: result.collection.tracks || [],
-          albums: result.collection.albums || [],
-          artists: result.collection.artists || []
-        });
-      }
-      // When collection is null, sync succeeded but nothing meaningful changed
-      // (only syncedAt timestamps updated). Current UI state is already correct.
+      // What the sync changed, applied to the Collection as it is now
+      // (#1816). A sync the user started shows its result whatever it drops.
+      applySyncChanges(result.changes, { guard: false, since: syncSince });
 
       // Reload playlists if they were synced
       if (settings.syncPlaylists && selectedPlaylists.length > 0) {
@@ -10180,7 +10236,7 @@ const Parachord = () => {
                     playlistsChanged = true;
                     modifiedPlaylistIds.add(playlist.id);
                     pushOk = true;
-                  } else if (pushResult?.error === 'PLAYLIST_NOT_FOUND' || pushResult?.error?.includes('404')) {
+                  } else if (pushResult?.error === 'PLAYLIST_NOT_FOUND') {
                     playlist.syncedTo[providerId].pendingAction = 'remote-deleted';
                     playlistsChanged = true;
                     modifiedPlaylistIds.add(playlist.id);
@@ -10188,12 +10244,6 @@ const Parachord = () => {
                     console.warn(`[Sync] Remote playlist "${playlist.title}" was deleted on ${providerId}`);
                   }
                 } catch (err) {
-                  if (err.message?.includes('404') || err.message?.includes('Not Found')) {
-                    playlist.syncedTo[providerId].pendingAction = 'remote-deleted';
-                    playlistsChanged = true;
-                    modifiedPlaylistIds.add(playlist.id);
-                    pushOk = true; // remote gone — definitive, not a rate-limit failure
-                  }
                   console.warn(`[Sync] Failed to push playlist "${playlist.title}" to ${providerId}:`, err.message);
                 }
                 if (notePushOutcome(pushOk)) break;
@@ -10253,12 +10303,12 @@ const Parachord = () => {
 
         // Push locally-added collection items to this provider
         try {
+          // The marks go on the Collection as it is when the push answers,
+          // not on the copy loaded here (#1816).
           const collection = await window.electron.collection.load();
-          const collectionChanged = await pushCollectionToProvider(collection, providerId, settings);
-
-          if (collectionChanged) {
-            await window.electron.collection.save(collection);
-            setCollectionData(collection);
+          const loaded = structuredClone(collection);
+          if (await pushCollectionToProvider(collection, providerId, settings)) {
+            applySyncChanges(collectionChanges(loaded, collection), { guard: false });
           }
         } catch (err) {
           console.warn(`[Sync] Collection push failed after manual sync:`, err.message);
@@ -10920,7 +10970,7 @@ const Parachord = () => {
               confirmedMs = Math.round(seekEl.currentTime * 1000);
             }
             if (activeResolver === 'applemusic') {
-              // Three sequential `if`s (NOT an else-if chain) is deliberate:
+              // Sequential `if`s (NOT an else-if chain) are deliberate:
               // each engine's seek can silently fail (e.g. native bridge
               // exists but isn't authorized for the current track) and the
               // try/catch swallows the error. With independent `if`s, a later
@@ -10930,10 +10980,6 @@ const Parachord = () => {
               // engine's read-back. parachord#858 (nit 2) noted the pattern
               // looks brittle but the alternative (early else-if returns)
               // regresses the silent-failure recovery path.
-              if (window._appleMusicPreviewAudio && !window._appleMusicPreviewAudio.paused) {
-                window._appleMusicPreviewAudio.currentTime = positionSec;
-                confirmedMs = Math.round(window._appleMusicPreviewAudio.currentTime * 1000);
-              }
               if (window.electron?.musicKit?.seek) {
                 try {
                   await window.electron.musicKit.seek(positionSec);
@@ -11222,11 +11268,25 @@ const Parachord = () => {
           break;
         case 'seek':
         case 'seek-relative':
-          // Seek intentionally not wired for v1 — handleSeek lives
-          // inside the dj-tools context and isn't ref-exposed. MPRIS
-          // canSeek is set to false so DE widgets render a read-only
-          // progress bar instead of an interactive slider. Follow-up
-          // would wire a handleSeekRef like handlePlayPauseRef etc.
+          handleMprisSeekControl(event, {
+            track: currentTrackRef.current,
+            position: progressRef.current || 0,
+            browserPlaybackActive: browserPlaybackActiveRef.current,
+            isExternalPlayback: isExternalPlaybackRef.current,
+            seek: handleSeekRef.current
+              ? (pos) => {
+                  // Ref flag keeps handleSeek's 1-arg signature intact (spotify-seek.test.js).
+                  mprisSeekPendingRef.current = true;
+                  try {
+                    handleSeekRef.current(pos);
+                  } finally {
+                    mprisSeekPendingRef.current = false;
+                  }
+                }
+              : null,
+            next: () => handleNextRef.current?.(),
+            syncPosition: (pos) => mprisPositionSyncRef.current.onExplicitSeek(pos),
+          });
           break;
         case 'set-shuffle':
           // A refusal leaves shuffleMode as it was, so the effect that
@@ -11253,6 +11313,7 @@ const Parachord = () => {
   // MPRIS: push track metadata on track change
   useEffect(() => {
     if (!window.electron?.mpris?.updateTrack) return;
+    mprisPositionSyncRef.current.onTrackChange(currentTrack);
     if (!currentTrack) {
       window.electron.mpris.updateTrack(null).catch(() => {});
       return;
@@ -11267,36 +11328,66 @@ const Parachord = () => {
       // don't relay an album-less card (live-reported 2026-10: both MPRIS
       // entries showed empty xesam:album for the same track).
       album: currentTrack.album || window.pickAlbumNameForTrack(currentTrack, null) || '',
-      duration: currentTrack.duration,
+      duration: playbackDurationSeconds(null, currentTrack),
       // Album art passes through as-is — HTTPS URLs work everywhere;
       // file:// URLs work for DEs that allow local file access;
       // Electron custom-protocol URLs (local-audio://) won't render in
       // external clients (acceptable v1 limitation, follow-up via #787).
       albumArt: currentTrack.albumArt || currentTrack.sources?.spotify?.albumArt
         || currentTrack.sources?.applemusic?.albumArt || null,
+      canSeek: !browserPlaybackActive && !isExternalPlayback,
     }).catch(() => {});
-  }, [currentTrack]);
+  }, [currentTrack, browserPlaybackActive, isExternalPlayback]);
 
-  // MPRIS: push playback state on play/pause change. The position push rides
-  // along: position is event-driven (state change / seek — the renderer does
-  // not poll it), and the native MPRIS player + the embedded-player mirror
-  // both need a real position at those moments (the mirror's cached position
-  // anchors the OS card; without it, a state change would anchor a stale
-  // position).
+  // MPRIS: push playback state on play/pause change. The anchor-only position
+  // push (`emitSeeked: false`) rides along so the native player's clock stays
+  // accurate across state transitions and metadata refreshes without emitting
+  // spurious Seeked signals (MPRIS 2.2 reserves Seeked for jumps).
   useEffect(() => {
     if (!window.electron?.mpris?.updatePlaybackState) return;
     if (!currentTrack) {
+      mprisPositionSyncRef.current.onPlaybackStateChange({ track: null, isPlaying: false, position: 0 });
       window.electron.mpris.updatePlaybackState('stopped').catch(() => {});
       return;
     }
-    // Position first: the mirror's state-transition push anchors the OS card
-    // with the CACHED position, so the position must land before the state
-    // push or the transition carries a stale anchor for one IPC batch.
-    if (window.electron.mpris.updatePosition) {
-      window.electron.mpris.updatePosition(progressRef.current).catch(() => {});
-    }
+    // Position first: anchor before state transition so a Playing/Paused flip
+    // starts ticking from the current position without a stale-anchor gap.
+    mprisPositionSyncRef.current.onPlaybackStateChange({
+      track: currentTrack,
+      isPlaying,
+      position: progressRef.current,
+    });
     window.electron.mpris.updatePlaybackState(isPlaying ? 'playing' : 'paused').catch(() => {});
   }, [isPlaying, currentTrack]);
+
+  // MPRIS: re-anchor when real playback progress drifts from the MPRIS clock
+  // by >= 2s (e.g. after a buffer stall or an external Spotify Connect seek).
+  // Deferred to a 0ms macrotask so synchronous setProgress(0) calls right
+  // before React commits setTrackLoading(true) / setCurrentTrack(next) see
+  // the post-commit refs and never emit a stale re-anchor on the outgoing track.
+  useEffect(() => {
+    if (!window.electron?.mpris?.updatePosition) return undefined;
+    let timer = null;
+    const check = () => {
+      timer = null;
+      mprisPositionSyncRef.current.onProgressTick({
+        track: currentTrackRef.current,
+        position: progressRef.current,
+        isPlaying: isPlayingRef.current,
+        seeking: seekingRef.current,
+        loading: trackLoadingRef.current,
+        blocked: browserPlaybackActiveRef.current || isExternalPlaybackRef.current,
+      });
+    };
+    const unsubscribe = subscribeProgress(() => {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(check, 0);
+    });
+    return () => {
+      unsubscribe();
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [subscribeProgress]);
 
   // MPRIS: push shuffle state on toggle
   useEffect(() => {
@@ -11322,6 +11413,33 @@ const Parachord = () => {
       setDiscordPresenceEnabled(Boolean(status.enabled));
       setDiscordPresenceState(status);
     }).catch(() => {});
+  }, []);
+
+  // Linux system tray: read platform support, StatusNotifierWatcher availability,
+  // and the stored close_to_tray toggle from main (single source of truth), and
+  // stay in sync if a tray host appears or disappears mid-session.
+  useEffect(() => {
+    const trayBridge = window.electron?.tray;
+    if (!trayBridge?.getSettings) return;
+    let cancelled = false;
+    let sawStatusEvent = false;
+    const unsubscribe = trayBridge.onStatusChanged?.((status) => {
+      if (cancelled) return;
+      if (status && typeof status.active === 'boolean') {
+        sawStatusEvent = true;
+        setTrayActive(status.active);
+      }
+    });
+    trayBridge.getSettings().then((settings) => {
+      if (cancelled || !settings) return;
+      setTraySupported(Boolean(settings.supported));
+      if (!sawStatusEvent) setTrayActive(Boolean(settings.active));
+      setCloseToTray(Boolean(settings.closeToTray));
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      if (typeof unsubscribe === 'function') unsubscribe();
+    };
   }, []);
 
   // Local server port: read what main bound, and say so when it could not
@@ -12710,10 +12828,8 @@ ${trackListXml}
         // Only update progress if Apple Music is the active resolver
         const track = currentTrackRef.current;
         if (track?._activeResolver === 'applemusic' && typeof data.position === 'number') {
-          // Skip if preview audio is actively playing (it has its own timeupdate listener)
           // Skip if user is dragging the progress slider
-          const previewPlaying = window._appleMusicPreviewAudio && !window._appleMusicPreviewAudio.paused;
-          if (!previewPlaying && !seekingRef.current) {
+          if (!seekingRef.current) {
             setProgress(data.position);
           }
           // Always update interpolation baseline for smooth progress between polls
@@ -12762,14 +12878,6 @@ ${trackListXml}
       }
     };
 
-    const handlePreviewEnded = () => {
-      const track = currentTrackRef.current;
-      if (track?._activeResolver === 'applemusic') {
-        console.log('[AppleMusic] Preview ended, advancing to next');
-        if (handleNextRef.current) handleNextRef.current(false, { trigger: 'ended' });
-      }
-    };
-
     // Apple Music session error (error 6: the Mac's player isn't ready, as
     // after a macOS update until the Music app has run once, or terms not
     // accepted). The plug-in falls back to MusicKit JS, so the track still
@@ -12780,62 +12888,17 @@ ${trackListXml}
     };
 
     window.addEventListener('musickit-track-ended', handleMusicKitTrackEnded);
-    window.addEventListener('applemusic-preview-ended', handlePreviewEnded);
     window.addEventListener('applemusic-session-error', handleAppleMusicSessionError);
     return () => {
       window.removeEventListener('musickit-track-ended', handleMusicKitTrackEnded);
-      window.removeEventListener('applemusic-preview-ended', handlePreviewEnded);
       window.removeEventListener('applemusic-session-error', handleAppleMusicSessionError);
     };
   }, []);
 
-  // Apple Music preview audio progress tracking
-  // The preview audio element (window._appleMusicPreviewAudio) is created lazily in the
-  // resolver's play method, separate from audioRef.current, so it needs its own timeupdate listener.
-  // This covers the fallback path when both native MusicKit and MusicKit JS are unavailable.
-  useEffect(() => {
-    if (!currentTrack || currentTrack._activeResolver !== 'applemusic' || !isPlaying) return;
-
-    let listenerAttached = false;
-    let checkInterval = null;
-
-    const handlePreviewTimeUpdate = () => {
-      if (window._appleMusicPreviewAudio && !window._appleMusicPreviewAudio.paused && !seekingRef.current) {
-        const currentTime = window._appleMusicPreviewAudio.currentTime;
-        setProgress(currentTime);
-        if (window.scrobbleManager) {
-          window.scrobbleManager.onProgressUpdate(currentTime);
-        }
-      }
-    };
-
-    // Attach immediately if element exists, otherwise poll for lazy creation
-    if (window._appleMusicPreviewAudio) {
-      window._appleMusicPreviewAudio.addEventListener('timeupdate', handlePreviewTimeUpdate);
-      listenerAttached = true;
-    } else {
-      checkInterval = setInterval(() => {
-        if (window._appleMusicPreviewAudio && !listenerAttached) {
-          window._appleMusicPreviewAudio.addEventListener('timeupdate', handlePreviewTimeUpdate);
-          listenerAttached = true;
-          clearInterval(checkInterval);
-          checkInterval = null;
-        }
-      }, 200);
-    }
-
-    return () => {
-      if (checkInterval) clearInterval(checkInterval);
-      if (window._appleMusicPreviewAudio && listenerAttached) {
-        window._appleMusicPreviewAudio.removeEventListener('timeupdate', handlePreviewTimeUpdate);
-      }
-    };
-  }, [currentTrack, isPlaying]);
-
   // Apple Music native MusicKit smooth progress interpolation
   // Native MusicKit polls every 5 seconds from the main process. This effect interpolates
   // between polls for smooth 1-second progress bar updates (same pattern as Spotify).
-  // Skipped when preview audio or MusicKit JS is providing real-time updates.
+  // Skipped when MusicKit JS is providing real-time updates.
   useEffect(() => {
     const isAppleMusicActive = currentTrack?._activeResolver === 'applemusic';
     const hasValidDuration = currentTrack?.duration && currentTrack.duration > 0;
@@ -12845,12 +12908,9 @@ ${trackListXml}
         const baseline = appleMusicProgressBaselineRef.current;
         // Only interpolate when:
         // 1. We have a valid baseline from native polling (timestamp > 0)
-        // 2. Preview audio is NOT actively playing (it has its own timeupdate)
-        // 3. Baseline indicates playback is happening
+        // 2. Baseline indicates playback is happening
         // A loading track holds its position: the old one is already paused
         // (lib/progress-interpolation.js).
-        const previewPlaying = window._appleMusicPreviewAudio && !window._appleMusicPreviewAudio.paused;
-        if (previewPlaying) return;
         const position = interpolatedProgress({ baseline, now: Date.now(), duration: currentTrack.duration, seeking: seekingRef.current, loading: trackLoading });
         if (position !== null) {
           setProgress(position);
@@ -13868,7 +13928,7 @@ ${trackListXml}
   // re-import, not skip those loves forever). Callers that ignore the
   // result are unaffected.
   const saveCollection = useCallback(async (newData) => {
-    if (!window.electron?.collection?.save) return false;
+    if (!window.electron?.collection?.save || restoreInProgressRef.current) return false;
 
     // Defense against the startup-race wipe: if the collection hasn't
     // finished loading yet, refuse to write a wholesale-empty payload
@@ -13887,6 +13947,7 @@ ${trackListXml}
       return false;
     }
 
+    collectionSaveCountRef.current++;
     try {
       const result = await window.electron.collection.save(newData);
       if (!result?.success) {
@@ -13920,16 +13981,21 @@ ${trackListXml}
       const updatedTracks = prev.tracks.map(track => {
         const newSources = updates[track.id];
         if (newSources) {
-          // Merge new sources with existing, keeping existing sources if they exist
+          // Merge new sources with existing. A plug-in that already has a saved
+          // source is replaced when it now names a different one (a re-indexed
+          // library's new song id); a no-match answer never replaces one
+          // (lib/playback-helpers.js replacesSavedSource).
           const mergedSources = { ...track.sources };
+          let changed = false;
           for (const [resolverId, sourceData] of Object.entries(newSources)) {
-            if (!mergedSources[resolverId]) {
+            if (replacesSavedSource(mergedSources[resolverId], sourceData)) {
               // Add resolvedAt timestamp for TTL tracking
               mergedSources[resolverId] = { ...sourceData, resolvedAt: now };
-              hasChanges = true;
+              changed = true;
             }
           }
-          if (Object.keys(mergedSources).length > Object.keys(track.sources || {}).length) {
+          if (changed) {
+            hasChanges = true;
             return { ...track, sources: mergedSources };
           }
         }
@@ -14001,15 +14067,19 @@ ${trackListXml}
         const updatedTracks = playlist.tracks.map(track => {
           const newSources = trackUpdates[track.id];
           if (newSources) {
+            // Same rule as the Collection's flush (replacesSavedSource): a
+            // plug-in naming a different source replaces its saved one.
             const mergedSources = { ...track.sources };
+            let changed = false;
             for (const [resolverId, sourceData] of Object.entries(newSources)) {
-              if (!mergedSources[resolverId]) {
+              if (replacesSavedSource(mergedSources[resolverId], sourceData)) {
                 // Add resolvedAt timestamp for TTL tracking
                 mergedSources[resolverId] = { ...sourceData, resolvedAt: now };
-                hasChanges = true;
+                changed = true;
               }
             }
-            if (Object.keys(mergedSources).length > Object.keys(track.sources || {}).length) {
+            if (changed) {
+              hasChanges = true;
               return { ...track, sources: mergedSources };
             }
           }
@@ -14114,17 +14184,110 @@ ${trackListXml}
     return entries;
   }, []);
 
+  // A save or a removal in the Collection, sent to the sync providers now
+  // (#1813): every provider whose sync is on, that syncs this kind with it
+  // switched on, and whose id the item has (lib/collection-push.js
+  // immediateTargets), never a branch on a service's name. They used to check
+  // only Spotify's and Apple Music's on-switches by name, ignore the per-kind
+  // switches, read a removal's id only off the row itself, and never mark a
+  // successful save, so the next background push sent it again.
+  const patchCollectionRow = useCallback((kind, rowId, patch) => {
+    setCollectionData(prev => {
+      const rows = prev[kind] || [];
+      const index = rows.findIndex(r => r.id === rowId);
+      if (index === -1) return prev;
+      const patched = patch(rows[index]);
+      if (patched === rows[index]) return prev;
+      const next = [...rows];
+      next[index] = patched;
+      const newData = { ...prev, [kind]: next };
+      saveCollection(newData);
+      return newData;
+    });
+  }, [saveCollection]);
+
+  const saveToSyncProviders = useCallback(async (kind, item, rowId, label) => {
+    const providers = await syncProviderList();
+    // The providers' ids the item came with stay on the saved row, so the
+    // background push can send it later (with that kind switched on, or the
+    // service signed in) and a removal can find it (#1813).
+    // A row written before the provider list arrived gets them now; one
+    // written after already has them, and this writes nothing.
+    const ids = nativeIdFields(item, providers);
+    patchCollectionRow(kind, rowId, row => {
+      const missing = Object.keys(ids).filter(key => row[key] == null);
+      return missing.length === 0 ? row : { ...ids, ...row };
+    });
+    if (!window.electron?.sync) return;
+    const call = COLLECTION_CALLS[kind].save;
+    for (const { provider, id } of immediateTargets(item, kind, providers, resolverSyncSettingsRef.current)) {
+      window.electron.sync[call](provider.id, [id])
+        .then(r => {
+          if (!r?.success) return;
+          console.log(`[Sync] Saved "${label}" to ${provider.id} (${kind})`);
+          patchCollectionRow(kind, rowId, row => markPushed(row, provider.id, Date.now()));
+        })
+        .catch(err => console.warn(`[Sync] Failed to save "${label}" to ${provider.id}:`, err?.message || err));
+    }
+  }, [patchCollectionRow]);
+
+  const removeFromSyncProviders = useCallback(async (kind, rows, label) => {
+    if (!window.electron?.sync || rows.length === 0) return;
+    const providers = await syncProviderList();
+    const call = COLLECTION_CALLS[kind].remove;
+    for (const provider of providers) {
+      const ids = [...new Set(rows.flatMap(row =>
+        immediateTargets(row, kind, [provider], resolverSyncSettingsRef.current).map(t => t.id)))];
+      if (ids.length === 0) continue;
+      window.electron.sync[call](provider.id, ids)
+        .then(r => r?.success && console.log(`[Sync] Removed "${label}" from ${provider.id} (${kind})`))
+        .catch(err => console.warn(`[Sync] Failed to remove "${label}" from ${provider.id}:`, err?.message || err));
+    }
+  }, []);
+
+  // Album and artist tombstones (#1815; songs write theirs through
+  // deriveTombstoneEntries): removing one writes a tombstone for every
+  // service id on the removed rows, whatever the sync settings, so the next
+  // sync doesn't bring back what the service didn't remove (Apple Music
+  // can't unsave an album; a paused, offline or signed-out service is never
+  // asked). Saving it here again clears them (`clear`). Called before the
+  // service is asked, as a song's removal is.
+  const writeRowTombstones = useCallback(async (kind, rows, { clear = false } = {}) => {
+    const api = window.electron?.tombstones;
+    if (!api || !rows?.length) return;
+    const entries = serviceIdEntries(rows, await syncProviderList());
+    if (entries.length === 0) return;
+    (clear ? api.clearBatch(entries, kind) : api.addBatch(entries, kind))
+      .then(r => {
+        const n = clear ? r?.cleared : r?.written;
+        if (n > 0) console.log(`[Tombstones] ${clear ? 'Cleared' : 'Wrote'} ${n} ${kind} entries`);
+      })
+      .catch(err => console.warn(`[Tombstones] ${kind} ${clear ? 'clearBatch' : 'addBatch'} failed:`, err?.message || err));
+  }, []);
+
   const addTrackToCollection = useCallback((track) => {
     const trackId = generateTrackId(track.artist, track.title, track.album);
 
+    // Saved already, this copy or another release's (#1240): stop here. Going
+    // on would like this version on the synced services too, and the next
+    // sync would bring it back as a second row; an exact duplicate would
+    // only send it again (#1814).
+    const saved = collectionDataRef.current?.tracks || [];
+    if (findSavedSong(saved, track)) {
+      showToast(`${track.title} is already in your collection`);
+      return;
+    }
+
+    const addedAt = Date.now();
     setCollectionData(prev => {
       // Check for duplicate
-      if (findSavedTrack(prev.tracks, track)) {
+      if (findSavedSong(prev.tracks, track)) {
         showToast(`${track.title} is already in your collection`);
         return prev;
       }
 
       const newTrack = {
+        ...nativeIdFields(track, syncProvidersListRef.current),
         id: trackId,
         title: track.title,
         artist: track.artist,
@@ -14132,8 +14295,9 @@ ${trackListXml}
         duration: track.duration,
         albumArt: track.albumArt,
         sources: track.sources || {},
-        addedAt: Date.now()
+        addedAt
       };
+      newTrack.syncSources = manualSyncSources(addedAt);
 
       const newData = { ...prev, tracks: [...prev.tracks, newTrack] };
       // Save async (don't block state update)
@@ -14153,73 +14317,41 @@ ${trackListXml}
         .catch(err => console.warn('[Tombstones] clearBatch failed:', err?.message || err));
     }
 
-    // Push to connected sync providers (fire-and-forget)
-    const syncSettings = resolverSyncSettingsRef.current;
-    if (syncSettings && window.electron?.sync) {
-      // Spotify
-      if (syncSettings.spotify?.enabled && (track.spotifyId || track.sources?.spotify?.spotifyId)) {
-        const spotifyId = track.spotifyId || track.sources?.spotify?.spotifyId;
-        window.electron.sync.saveTracks('spotify', [spotifyId])
-          .then(r => r.success && console.log(`[Sync] Saved "${track.title}" to Spotify Liked Songs`))
-          .catch(err => console.warn('[Sync] Failed to save track to Spotify:', err.message));
-      }
-      // Apple Music
-      if (syncSettings.applemusic?.enabled && (track.appleMusicId || track.sources?.applemusic?.appleMusicId)) {
-        const appleMusicId = track.appleMusicId || track.sources?.applemusic?.appleMusicId;
-        window.electron.sync.saveTracks('applemusic', [appleMusicId])
-          .then(r => r.success && console.log(`[Sync] Saved "${track.title}" to Apple Music Library`))
-          .catch(err => console.warn('[Sync] Failed to save track to Apple Music:', err.message));
-      }
-    }
+    // Push to connected sync providers (fire-and-forget, #1813)
+    saveToSyncProviders('tracks', track, trackId, track.title);
 
     // Push love to LB/LFM (opt-in per service). Fire-and-forget — local
     // collection state is authoritative, remote love is best-effort.
     pushLoveToScrobblers({ ...track, id: trackId }, { justAdded: true }).catch(err => {
       console.warn('[love-push] error:', err?.message || err);
     });
-  }, [saveCollection, showToast, showSidebarBadge, deriveTombstoneEntries]);
+  }, [saveCollection, showToast, showSidebarBadge, deriveTombstoneEntries, saveToSyncProviders]);
 
-  // Remove track from collection
-  const removeTrackFromCollection = useCallback((track) => {
+  // Remove a track from the collection: every saved copy of the song (the
+  // album and single versions, #1240), or with `oneRow` only the row itself
+  // (a row of the Collection list).
+  const removeTrackFromCollection = useCallback((track, { oneRow = false } = {}) => {
     setCollectionData(prev => {
-      // Try to find by stored ID first (handles synced tracks where ID was generated
-      // from different metadata than the stored artist/title/album fields)
-      let existingIndex = -1;
-      let matchId = null;
-      if (track.id) {
-        existingIndex = prev.tracks.findIndex(t => t.id === track.id);
-        matchId = track.id;
-      }
-      // Fall back to generated ID (for tracks from playbar or other views without matching IDs)
-      if (existingIndex === -1) {
-        const generatedId = generateTrackId(track.artist, track.title, track.album);
-        existingIndex = prev.tracks.findIndex(t => t.id === generatedId);
-        matchId = generatedId;
-      }
-      // A row saved with a placeholder album matches on artist and title.
-      if (existingIndex === -1) {
-        const saved = findSavedTrack(prev.tracks, track);
-        if (saved) {
-          existingIndex = prev.tracks.indexOf(saved);
-          matchId = saved.id;
-        }
-      }
-      if (existingIndex === -1) {
+      // The track's own id first (synced tracks' ids can come from different
+      // metadata than the stored artist/title/album), then the generated id,
+      // then by name: see lib/collection-ids.js.
+      const one = oneRow ? findSavedTrack(prev.tracks, track) : null;
+      const rows = oneRow ? (one ? [one] : []) : savedCopies(prev.tracks, track);
+      if (rows.length === 0) {
         showToast(`${track.title} is not in your collection`);
         return prev;
       }
-
-      const existingTrack = prev.tracks[existingIndex];
+      const ids = new Set(rows.map(r => r.id));
 
       // Write tombstones for every (providerId, externalId) we can
-      // derive from the removed track (parachord#864). This is the
+      // derive from the removed rows (parachord#864). This is the
       // durable record of "user removed this on purpose" — even when
       // remote-remove succeeds, even when it fails silently, even
       // when no remove API exists (Apple Music). Without this, the
       // next sync sees the track present on the remote, missing
       // locally, and re-imports it. Fire-and-forget; local removal
       // is authoritative regardless of tombstone-write outcome.
-      const tombstoneEntries = deriveTombstoneEntries(existingTrack);
+      const tombstoneEntries = rows.flatMap(row => deriveTombstoneEntries(row));
       if (tombstoneEntries.length > 0 && window.electron?.tombstones) {
         window.electron.tombstones.addBatch(tombstoneEntries)
           .then(r => r?.written > 0 && console.log(`[Tombstones] Wrote ${r.written} entries for removed "${track.title}"`))
@@ -14229,50 +14361,40 @@ ${trackListXml}
       // A queued love-push for a removed track must not fire after the removal
       // (it would land a love newer than the removal and bring the track back
       // on the next import, parachord#1071 review).
-      if (loveRetryQueueRef.current.size > 0 && matchId) {
-        loveRetryQueueRef.current.delete(matchId);
-      }
-      // Delete the removed row's love-push mark: this removal writes its own
+      ids.forEach(id => loveRetryQueueRef.current.delete(id));
+      // Delete the removed rows' love-push marks: this removal writes its own
       // `love-import` name tombstone, so the mark isn't needed — and left
       // behind it would read as a pre-ship removal through the orphan
       // heuristic on the next import (parachord#1071 review). If that
       // tombstone write itself fails, neither protection holds and the next
       // import re-adds the track — same blast radius a failed tombstone write
       // already has for sync (#864).
-      if (matchId && lovePushedKeysRef.current && lovePushedKeysRef.current[matchId]) {
-        const without = { ...lovePushedKeysRef.current };
-        delete without[matchId];
+      const marks = lovePushedKeysRef.current;
+      if (marks && [...ids].some(id => marks[id])) {
+        const without = { ...marks };
+        ids.forEach(id => { delete without[id]; });
         lovePushedKeysRef.current = without;
         window.electron.store.set('love_pushed_keys', without).catch(() => {});
       }
 
-      // Remove from connected sync providers
-      const syncSettings = resolverSyncSettingsRef.current;
-      if (window.electron?.sync) {
-        // Spotify: remove if synced from or pushed to Spotify
-        // Only while Spotify sync is on: a paused service is never called
-        // (the tombstone keeps the next sync from bringing it back).
-        if (syncSettings?.spotify?.enabled && existingTrack.spotifyId) {
-          window.electron.sync.removeTracks('spotify', [existingTrack.spotifyId])
-            .then(result => {
-              if (result.success) console.log(`[Sync] Removed "${track.title}" from Spotify Liked Songs`);
-            })
-            .catch(err => console.warn('[Sync] Failed to remove track from Spotify:', err.message));
-        }
-        // Apple Music: API doesn't support removal. The tombstone
-        // written above is the only durable record — every sync will
-        // see the track still on AM remote, but the tombstone filter
-        // (parachord#864) blocks the re-import.
-      }
+      // Remove from connected sync providers (#1813): only while a service's
+      // sync is on and its tracks switched on (a paused service is never
+      // called; the tombstone keeps the next sync from bringing it back), by
+      // its id on the row or on the row's source there. Apple Music has no
+      // removal: main answers that it can't, and the tombstone filter
+      // (parachord#864) blocks the re-import.
+      removeFromSyncProviders('tracks', rows, track.title);
 
-      const newTracks = prev.tracks.filter(t => t.id !== matchId);
+      const newTracks = prev.tracks.filter(t => !ids.has(t.id));
       const newData = { ...prev, tracks: newTracks };
       // Save async (don't block state update)
       saveCollection(newData);
-      showToast(`Removed ${track.title} from Collection`);
+      showToast(rows.length > 1
+        ? `Removed ${countOf(rows.length, 'copy', 'copies')} of ${track.title} from Collection`
+        : `Removed ${track.title} from Collection`);
       return newData;
     });
-  }, [saveCollection, showToast, deriveTombstoneEntries]);
+  }, [saveCollection, showToast, deriveTombstoneEntries, removeFromSyncProviders]);
 
   // Add album to collection
   const addAlbumToCollection = useCallback((album) => {
@@ -14280,6 +14402,16 @@ ${trackListXml}
     // A local album the user removed earlier comes back with it (#1532).
     setHiddenLocalAlbumKeys(prev => unhideLocalAlbum(prev, albumIdentity(album.artist, album.title)));
 
+    // Saved already, as this album or another copy of it ("X" when "X - EP"
+    // is saved): stop before anything is sent, or the services would save
+    // this copy too and the next sync would bring it back as a second album
+    // (#1814).
+    if (findSavedAlbumCopy(album, collectionDataRef.current?.albums || [])) {
+      showToast(`${album.title} is already in your collection`);
+      return;
+    }
+
+    const addedAt = Date.now();
     setCollectionData(prev => {
       // Check for duplicate: the same id, or another saved copy of the same
       // album ("X" when "X - EP" is saved, and the reverse), which the
@@ -14290,13 +14422,15 @@ ${trackListXml}
       }
 
       const newAlbum = {
+        ...savedRowFields('albums', album, syncProvidersListRef.current),
         id: albumId,
         title: album.title,
         artist: album.artist,
         year: album.year || null,
         art: album.art || album.albumArt || null,
         trackCount: album.trackCount || null,
-        addedAt: Date.now()
+        addedAt,
+        syncSources: manualSyncSources(addedAt)
       };
 
       const newData = { ...prev, albums: [...prev.albums, newAlbum] };
@@ -14306,23 +14440,12 @@ ${trackListXml}
       return newData;
     });
 
-    // Push to connected sync providers (fire-and-forget)
-    const syncSettings = resolverSyncSettingsRef.current;
-    if (syncSettings && window.electron?.sync) {
-      if (syncSettings.spotify?.enabled && (album.spotifyId || album.sources?.spotify?.spotifyId)) {
-        const spotifyId = album.spotifyId || album.sources?.spotify?.spotifyId;
-        window.electron.sync.saveAlbums('spotify', [spotifyId])
-          .then(r => r.success && console.log(`[Sync] Saved "${album.title}" to Spotify Saved Albums`))
-          .catch(err => console.warn('[Sync] Failed to save album to Spotify:', err.message));
-      }
-      if (syncSettings.applemusic?.enabled && (album.appleMusicId || album.sources?.applemusic?.appleMusicId)) {
-        const appleMusicId = album.appleMusicId || album.sources?.applemusic?.appleMusicId;
-        window.electron.sync.saveAlbums('applemusic', [appleMusicId])
-          .then(r => r.success && console.log(`[Sync] Saved "${album.title}" to Apple Music Library`))
-          .catch(err => console.warn('[Sync] Failed to save album to Apple Music:', err.message));
-      }
-    }
-  }, [saveCollection, showToast, showSidebarBadge]);
+    // Saved again here: a removal's tombstones no longer hold (#1815).
+    writeRowTombstones('albums', [album], { clear: true });
+    // Push to connected sync providers (fire-and-forget, #1813); keeps the
+    // album's service ids on the row.
+    saveToSyncProviders('albums', album, albumId, album.title);
+  }, [saveCollection, showToast, showSidebarBadge, saveToSyncProviders, writeRowTombstones]);
 
   // Update album track count in collection (used when release data is loaded)
   const updateCollectionAlbumTrackCount = useCallback((artistName, albumTitle, trackCount) => {
@@ -14426,6 +14549,13 @@ ${trackListXml}
     if (!hasArtistPage(artist)) return;
     const artistId = generateArtistId(artist.name);
 
+    // Followed already: stop before anything is sent (#1814).
+    if ((collectionDataRef.current?.artists || []).some(a => a.id === artistId)) {
+      showToast(`${artist.name} is already in your collection`);
+      return;
+    }
+
+    const addedAt = Date.now();
     setCollectionData(prev => {
       // Check for duplicate
       if (prev.artists.some(a => a.id === artistId)) {
@@ -14434,10 +14564,12 @@ ${trackListXml}
       }
 
       const newArtist = {
+        ...savedRowFields('artists', artist, syncProvidersListRef.current),
         id: artistId,
         name: artist.name,
         image: artist.image || null,
-        addedAt: Date.now()
+        addedAt,
+        syncSources: manualSyncSources(addedAt)
       };
 
       const newData = { ...prev, artists: [...prev.artists, newArtist] };
@@ -14447,18 +14579,12 @@ ${trackListXml}
       return newData;
     });
 
-    // Push to connected sync providers (fire-and-forget)
-    // Note: Apple Music doesn't support following artists via API
-    const syncSettings = resolverSyncSettingsRef.current;
-    if (syncSettings && window.electron?.sync) {
-      if (syncSettings.spotify?.enabled && (artist.spotifyId || artist.sources?.spotify?.spotifyId)) {
-        const spotifyId = artist.spotifyId || artist.sources?.spotify?.spotifyId;
-        window.electron.sync.followArtists('spotify', [spotifyId])
-          .then(r => r.success && console.log(`[Sync] Followed "${artist.name}" on Spotify`))
-          .catch(err => console.warn('[Sync] Failed to follow artist on Spotify:', err.message));
-      }
-    }
-  }, [saveCollection, showToast, showSidebarBadge]);
+    // Followed again here: a removal's tombstones no longer hold (#1815).
+    writeRowTombstones('artists', [artist], { clear: true });
+    // Push to connected sync providers (fire-and-forget, #1813). A provider
+    // that can't follow artists (Apple Music) doesn't sync the kind.
+    saveToSyncProviders('artists', artist, artistId, artist.name);
+  }, [saveCollection, showToast, showSidebarBadge, saveToSyncProviders, writeRowTombstones]);
 
   // Remove album from collection
   const removeAlbumFromCollection = useCallback((album) => {
@@ -14484,21 +14610,13 @@ ${trackListXml}
         return prev;
       }
 
-      for (const existingAlbum of prev.albums.filter(a => matchIds.has(a.id))) {
-        // Remove from connected sync providers
-        const syncSettings = resolverSyncSettingsRef.current;
-        if (window.electron?.sync) {
-          // Only while Spotify sync is on: a paused service is never called
-          // (the tombstone keeps the next sync from bringing it back).
-          if (syncSettings?.spotify?.enabled && existingAlbum.spotifyId) {
-            window.electron.sync.removeAlbums('spotify', [existingAlbum.spotifyId])
-              .then(result => {
-                if (result.success) console.log(`[Sync] Removed "${existingAlbum.title}" from Spotify Saved Albums`);
-              })
-              .catch(err => console.warn('[Sync] Failed to remove album from Spotify:', err.message));
-          }
-        }
-      }
+      // Tombstones first, so the next sync can't bring them back (#1815);
+      // then remove from connected sync providers (#1813): only while a
+      // service's sync is on and its albums switched on, by its id on the
+      // row or on the row's source there.
+      const removedRows = prev.albums.filter(a => matchIds.has(a.id));
+      writeRowTombstones('albums', removedRows);
+      removeFromSyncProviders('albums', removedRows, album.title);
 
       const newAlbums = prev.albums.filter(a => !matchIds.has(a.id));
       const newData = { ...prev, albums: newAlbums };
@@ -14506,7 +14624,7 @@ ${trackListXml}
       showToast(`Removed ${album.title} from Collection`);
       return newData;
     });
-  }, [saveCollection, showToast]);
+  }, [saveCollection, showToast, removeFromSyncProviders, writeRowTombstones]);
 
   // Remove artist from collection
   const removeArtistFromCollection = useCallback((artist) => {
@@ -14521,19 +14639,11 @@ ${trackListXml}
 
       const existingArtist = prev.artists[existingIndex];
 
-      // Remove from connected sync providers
-      const syncSettings = resolverSyncSettingsRef.current;
-      if (window.electron?.sync) {
-        // Only while Spotify sync is on: a paused service is never called
-        // (the tombstone keeps the next sync from bringing it back).
-        if (syncSettings?.spotify?.enabled && existingArtist.spotifyId) {
-          window.electron.sync.unfollowArtists('spotify', [existingArtist.spotifyId])
-            .then(result => {
-              if (result.success) console.log(`[Sync] Unfollowed "${artist.name}" on Spotify`);
-            })
-            .catch(err => console.warn('[Sync] Failed to unfollow artist on Spotify:', err.message));
-        }
-      }
+      // Tombstones first (#1815), then remove from connected sync providers
+      // (#1813): only while a service's sync is on and its artists switched
+      // on, by its id on the row or on the row's source there.
+      writeRowTombstones('artists', [existingArtist]);
+      removeFromSyncProviders('artists', [existingArtist], artist.name);
 
       const newArtists = prev.artists.filter(a => a.id !== artistId);
       const newData = { ...prev, artists: newArtists };
@@ -14541,7 +14651,7 @@ ${trackListXml}
       showToast(`Removed ${artist.name} from Collection`);
       return newData;
     });
-  }, [saveCollection, showToast]);
+  }, [saveCollection, showToast, removeFromSyncProviders, writeRowTombstones]);
 
   // Listen for track/playlist context menu actions
   useEffect(() => {
@@ -14558,6 +14668,7 @@ ${trackListXml}
           const { tracks, failed } = await findArtistTopTracksRef.current(data.artist);
           if (tracks.length > 0) {
             addToQueue(tracks, { type: 'artist', name });
+            resolveTopTracksRef.current?.(tracks, name, { includeFirst: true });
           } else {
             showToast(failed ? `Couldn’t load ${name}’s top tracks. Try again.` : `No top tracks found for ${name}`, 'error');
           }
@@ -14737,7 +14848,7 @@ ${trackListXml}
         } else if (data.action === 'remove-from-collection') {
           // Remove from collection based on type
           if (data.type === 'track' && data.track) {
-            removeTrackFromCollection(data.track);
+            removeTrackFromCollection(data.track, { oneRow: data.oneRow === true });
           } else if (data.type === 'album' && data.album) {
             removeAlbumFromCollection(data.album);
           } else if (data.type === 'artist' && data.artist) {
@@ -15868,6 +15979,7 @@ ${trackListXml}
   useEffect(() => { keyForSpinoffDedupRef.current = keyForSpinoffDedup; });
   useEffect(() => { getArtistTopTracksRef.current = getArtistTopTracks; });
   useEffect(() => { findArtistTopTracksRef.current = findArtistTopTracks; });
+  useEffect(() => { resolveTopTracksRef.current = resolveTopTracks; });
   useEffect(() => { findSimilarTracksRef.current = findSimilarTracks; });
   useEffect(() => { findSimilarArtistsRef.current = findSimilarArtists; });
   useEffect(() => { setSchedulerPlaybackIndexRef.current = setSchedulerPlaybackIndex; });
@@ -16766,13 +16878,7 @@ ${trackListXml}
           if (tracks && tracks.length > 0) {
             // Use same pattern as onAlbumPlay - let handlePlay resolve via scheduler
             const context = { type: 'album', name: title, artist: artist };
-            const [firstTrack, ...remainingTracks] = tracks;
-            const taggedFirstTrack = { ...firstTrack, _playbackContext: context };
-
-            // Set queue with remaining tracks, then play first track
-            // handlePlay will resolve the track through the proper pipeline
-            setQueueWithContext(remainingTracks, context, true);
-            await handlePlayRef.current(taggedFirstTrack);
+            playTrackCollection(tracks, context);
           } else {
             setTrackLoading(false);
             showConfirmDialog({
@@ -17805,11 +17911,7 @@ ${trackListXml}
 
       try {
         const config = await getResolverConfig(resolver.id);
-        const answer = await resolver.resolve(track.artist, track.title, track.album, config);
-        const result = pickResolveAnswer(answer, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
-        if (!result && answer && !Array.isArray(answer)) {
-          console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${track.artist}"`);
-        }
+        const result = await resolveAndPick(resolver, { artist: track.artist, title: track.title, album: track.album, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) }, config);
 
         if (result) {
           const confidence = calculateConfidence(track, result);
@@ -19320,7 +19422,7 @@ ${trackListXml}
   };
 
   const saveCacheToStore = async () => {
-    if (!window.electron?.store) return;
+    if (!window.electron?.store || restoreInProgressRef.current) return;
 
     try {
       // Save album art cache (already has timestamps from when items were added)
@@ -21901,11 +22003,7 @@ ${trackListXml}
 
       try {
         const config = await getResolverConfig(resolver.id);
-        const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
-        const result = pickResolveAnswer(answer, { artist: artistName, title: track.title, album: track.album || null, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
-        if (!result && answer && !Array.isArray(answer)) {
-          console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${artistName}"`);
-        }
+        const result = await resolveAndPick(resolver, { artist: artistName, title: track.title, album: track.album || null, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) }, config);
 
         if (result) {
           // Use the canonical (artistName, track.title) we asked for as the
@@ -21960,6 +22058,18 @@ ${trackListXml}
         // Update UI with fresh sources (no "no match" markers on screen)
         queueTrackSources(trackKey, freshShown);
 
+        // The saved copies hold the same source records, so they keep the old
+        // id (a re-indexed library's song id, which is what changed here)
+        // unless they are rewritten too; the cached entry is not the only place
+        // a row reads its sources from.
+        if (track.id && collectionTracksRef.current.some(t => t.id === track.id)) {
+          queueCollectionSourceUpdate(track.id, freshSources);
+        }
+        const recheckedPlaylist = selectedPlaylistRef.current;
+        if (track.id && recheckedPlaylist?.id && recheckedPlaylist.tracks?.some(t => t.id === track.id)) {
+          queuePlaylistSourceUpdate(recheckedPlaylist.id, track.id, freshSources);
+        }
+
         console.log(`✅ Cache updated with ${Object.keys(freshSources).length} fresh source(s)`);
       } else {
         // No sources found - invalidate cache
@@ -21982,7 +22092,17 @@ ${trackListXml}
     // onScreen: the track is on screen (a page's visible row, the hovered
     // row, the open album), so the local-file gate below doesn't apply
     // (lib/enrichment-gate.js, #1532).
-    const { forceRefresh = false, isQueueResolution = false, signal, playlistId, forceEnrichment = false, onScreen = false } = options;
+    // forceResolvers: ask these plug-ins again even though the saved entry
+    // has their source, and don't answer from saved data this time (the play
+    // that failed because the source is gone: a re-indexed server handed the
+    // song a new id, so the plug-in's answer carries a new one). Without it
+    // the entry's own source reads as "already answered" in missingResolvers
+    // below, so the dead id was kept and its timestamp re-stamped.
+    // report: an object this lookup fills in with `unanswered`, the plug-ins
+    // it asked that threw or ran out of time (the live re-resolve after every
+    // saved source failed tells "couldn't answer" from "no match" by it, #1810).
+    const { forceRefresh = false, isQueueResolution = false, signal, playlistId, forceEnrichment = false, onScreen = false, forceResolvers = [], report = null } = options;
+    const forcedIds = new Set(forceResolvers || []);
 
     // Validate required parameters
     if (!track || !track.title) {
@@ -22041,35 +22161,11 @@ ${trackListXml}
           })
         )
       : {};
-    // For tracks synced from Spotify that have top-level spotifyUri/spotifyId but
-    // no sources.spotify yet (pre-existing synced tracks before sources were populated
-    // during sync), inject a Spotify source entry so the track is recognized as resolved.
-    if (track.spotifyUri && track.spotifyId && currentActiveResolvers.includes('spotify') && !persistedSources.spotify) {
-      persistedSources.spotify = {
-        id: `spotify-${track.spotifyId}`,
-        title: track.title,
-        artist: artistName,
-        album: track.album || '',
-        duration: track.duration || 0,
-        spotifyUri: track.spotifyUri,
-        spotifyId: track.spotifyId,
-        albumArt: track.albumArt,
-        confidence: 1.0
-      };
-    }
-    // Same fallback for Apple Music synced tracks with top-level appleMusicId
-    if (track.appleMusicId && currentActiveResolvers.includes('applemusic') && !persistedSources.applemusic) {
-      persistedSources.applemusic = {
-        id: `applemusic-${track.appleMusicId}`,
-        title: track.title,
-        artist: artistName,
-        album: track.album || '',
-        duration: track.duration || 0,
-        appleMusicId: track.appleMusicId,
-        appleMusicUrl: track.appleMusicUrl || null,
-        albumArt: track.albumArt,
-        confidence: 1.0
-      };
+    // The matches the track came with (spotifyUri + spotifyId, appleMusicId:
+    // lib/known-sources.js) count as saved sources, so only the other
+    // services are asked.
+    for (const [resolverId, source] of Object.entries(knownSources(track, artistName))) {
+      if (currentActiveResolvers.includes(resolverId) && !persistedSources[resolverId]) persistedSources[resolverId] = source;
     }
 
     const hasValidPersistedSources = Object.keys(persistedSources).length > 0;
@@ -22079,6 +22175,7 @@ ${trackListXml}
     // 2. Data exists and not expired
     // 3. Resolver settings haven't changed
     const cacheValid = !forceRefresh &&
+                      forcedIds.size === 0 &&
                       cachedData &&
                       (now - cachedData.timestamp) < CACHE_TTL.trackSources &&
                       cachedData.resolverHash === currentResolverHash;
@@ -22110,19 +22207,31 @@ ${trackListXml}
       canResolve(id) && (playbackResolversRef.current || currentActiveResolvers).includes(id));
     const missingResolvers = cacheValid
       ? resolversToAskAgain(cachedData, askAgainIds, now, missIsStale)
-      : currentActiveResolvers.filter(id =>
-        !availableResolverIds.includes(id) &&
-        currentResolvers.find(r => r.id === id)?.capabilities?.resolve
-      );
+      : currentActiveResolvers.filter(id => {
+        // A forced call asks exactly the forced plug-ins, never also the ones
+        // with no answer on file: the live re-resolve after every source
+        // failed (#1810) leaves the failed plug-ins out, and a server that
+        // hangs would otherwise be searched again for up to its budget.
+        if (forcedIds.size > 0 ? !forcedIds.has(id) : availableResolverIds.includes(id)) return false;
+        // A forced re-ask obeys the same playback limits as an ask-again: a
+        // plan-blocked plug-in would be asked for a source it then refuses.
+        if (forcedIds.has(id) && !(playbackResolversRef.current || currentActiveResolvers).includes(id)) return false;
+        return !!currentResolvers.find(r => r.id === id)?.capabilities?.resolve;
+      });
     // Set on a real cache hit that still has services to ask again; the
     // ask-again branch below then queries only those.
     let askAgainOnly = false;
+    let remainingMissing = missingResolvers;
     // What to save as the entry's `unanswered` map after a lookup: a service
     // asked this time with no entry in `sources` threw or timed out.
-    const unansweredAfter = (prev, asked, sources) => nextUnanswered(prev, {
-      failed: asked.filter(id => !sources[id]),
-      answered: asked.filter(id => sources[id]),
-    }, Date.now());
+    const unansweredAfter = (prev, asked, sources) => {
+      const failed = asked.filter(id => !sources[id]);
+      if (report) report.unanswered = failed;
+      return nextUnanswered(prev, {
+        failed,
+        answered: asked.filter(id => sources[id]),
+      }, Date.now());
+    };
 
     if (DEBUG_RESOLUTION && (cachedData || hasValidPersistedSources)) {
       console.log(`  🔍 Cache check for "${track.title}": in-memory=${!!cachedData}, persisted=${persistedResolverIds.join(', ') || 'none'}, missing: ${missingResolvers.join(', ') || 'none'}`);
@@ -22188,6 +22297,19 @@ ${trackListXml}
       // played fine pre-fix would be silently dropped at click time → "No
       // Enabled Source" dialog despite the source data being valid.
       const filteredCached = filterNoMatch(cachedData.sources);
+      let persistedMergedIntoCache = false;
+      for (const [resolverId, source] of Object.entries(persistedSources)) {
+        const cachedEntry = cachedData.sources?.[resolverId];
+        if (source && !source.noMatch && (!cachedEntry || (cachedEntry.noMatch && !source.resolvedAt))) {
+          filteredCached[resolverId] = source;
+          if (!cachedData.sources) cachedData.sources = {};
+          cachedData.sources[resolverId] = source;
+          persistedMergedIntoCache = true;
+        }
+      }
+      if (persistedMergedIntoCache) {
+        markTrackSourcesDirty();
+      }
       const displaySources = {};
       const targetTrackForScoring = { artist: artistName || track.artist || '', title: track.title || '' };
       for (const [resolverId, source] of Object.entries(filteredCached)) {
@@ -22210,6 +22332,12 @@ ${trackListXml}
           setTimeout(() => validateCachedSources(track, artistName, cachedData.sources, cacheKey, trackKey), 1000);
         }
 
+        return displaySources;
+      }
+      remainingMissing = persistedMergedIntoCache
+        ? missingResolvers.filter(id => !(cachedData.sources?.[id] && !cachedData.sources[id].noMatch))
+        : missingResolvers;
+      if (remainingMissing.length === 0) {
         return displaySources;
       }
       // Some services never answered: the cached sources are on screen, and
@@ -22269,7 +22397,10 @@ ${trackListXml}
       };
       return {};
     }
-    if (!cacheValid && hasRealPersistedSources && (missingResolvers.length === 0 || skipsLocalFill({ hasLocalSource, forceEnrichment, onScreen }))) {
+    // A forced re-ask is never answered from saved data, local-fill gate or
+    // not: that gate exists to keep a visible local-library track from querying
+    // every other service, not to keep a source the plug-in just refused.
+    if (!cacheValid && hasRealPersistedSources && forcedIds.size === 0 && (missingResolvers.length === 0 || skipsLocalFill({ hasLocalSource, forceEnrichment, onScreen }))) {
       if (DEBUG_RESOLUTION) console.log(`📦 Using persisted sources for: ${track.title} (sources: ${persistedResolverIds.join(', ')})`);
 
       // Re-score confidence under current calculateConfidence semantics so any
@@ -22340,11 +22471,7 @@ ${trackListXml}
           if (signal?.aborted) return;
 
           console.log(`  🔎 Trying ${resolver.id}...`);
-          const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
-          const result = pickResolveAnswer(answer, { artist: artistName, title: track.title, album: track.album || null, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) });
-          if (!result && answer && !Array.isArray(answer)) {
-            console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${artistName}"`);
-          }
+          const result = await resolveAndPick(resolver, { artist: artistName, title: track.title, album: track.album || null, mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track) }, config, { signal });
 
           if (signal?.aborted) return;
 
@@ -22359,6 +22486,7 @@ ${trackListXml}
               sources[resolver.id] = newMiss(resolver, now);
             } else {
               sources[resolver.id] = { ...result, confidence };
+              noteFound(trackKey, missingResolverInstances.length, sources);
               console.log(`  ✅ ${resolver.name}: Found match (confidence: ${(confidence * 100).toFixed(0)}%)`);
             }
           } else {
@@ -22373,7 +22501,7 @@ ${trackListXml}
         }
       });
 
-      await whileLooking(trackKey, missingResolverInstances.length, Promise.all(resolverPromises));
+      await whileLooking(trackKey, missingResolverInstances.length, Promise.all(resolverPromises), sources);
 
       if (signal?.aborted) return;
 
@@ -22411,14 +22539,14 @@ ${trackListXml}
 
     // If cache is valid but missing resolvers, query only the missing ones
     if (askAgainOnly) {
-      console.log(`🔍 Cache valid but missing ${missingResolvers.length} resolver(s), querying: ${missingResolvers.join(', ')}`);
+      console.log(`🔍 Cache valid but missing ${remainingMissing.length} resolver(s), querying: ${remainingMissing.join(', ')}`);
 
       // Start with cached sources, minus the stale misses being asked again
       const sources = { ...cachedData.sources };
-      for (const id of missingResolvers) if (isMiss(sources[id])) delete sources[id];
+      for (const id of remainingMissing) if (isMiss(sources[id])) delete sources[id];
 
       // Query only missing resolvers
-      const missingResolverInstances = missingResolvers
+      const missingResolverInstances = remainingMissing
         .map(id => currentResolvers.find(r => r.id === id))
         .filter(Boolean);
 
@@ -22427,6 +22555,7 @@ ${trackListXml}
         if (signal?.aborted) return;
 
         if (!resolver.capabilities.resolve || !resolver.play) return;
+        if (sources[resolver.id] && !isMiss(sources[resolver.id])) return;
 
         try {
           const config = await getResolverConfig(resolver.id);
@@ -22448,11 +22577,7 @@ ${trackListXml}
             else console.warn(`  ⚠️ ${resolver.name}: Rejecting the sourceUrl hint for "${track.title}"`);
           }
           if (!result) {
-            const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
-            result = pickResolveAnswer(answer, resolveTarget);
-            if (!result && answer && !Array.isArray(answer)) {
-              console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${artistName}"`);
-            }
+            result = await resolveAndPick(resolver, resolveTarget, config, { signal });
           }
 
           // Check abort before processing result
@@ -22469,6 +22594,7 @@ ${trackListXml}
               sources[resolver.id] = newMiss(resolver);
             } else {
               sources[resolver.id] = { ...result, confidence };
+              noteFound(trackKey, missingResolverInstances.length, sources);
               console.log(`  ✅ ${resolver.name}: Found match (confidence: ${(confidence * 100).toFixed(0)}%)`);
               if (resolver.capabilities?.local) {
                 console.log(`  📁 Local source structure:`, JSON.stringify(sources[resolver.id], null, 2));
@@ -22486,7 +22612,7 @@ ${trackListXml}
         }
       });
 
-      await whileLooking(trackKey, missingResolverInstances.length, Promise.all(resolverPromises));
+      await whileLooking(trackKey, missingResolverInstances.length, Promise.all(resolverPromises), sources);
 
       // Final abort check before state update - throw AbortError so scheduler knows resolution didn't complete
       if (signal?.aborted) {
@@ -22530,6 +22656,12 @@ ${trackListXml}
       console.log(`🔄 Resolver settings changed, re-resolving: ${track.title}`);
     }
 
+    // A forced re-ask with nothing to force (the plug-in was turned off between
+    // the play and its failure, or its plan can't play) must not fall through
+    // to the fan-out below: that would answer from no service and overwrite the
+    // entry — and the row's icons — with an empty answer.
+    if (forcedIds.size > 0 && missingResolvers.length === 0) return {};
+
     console.log(`🔍 Resolving: ${artistName} - ${track.title}${forceRefresh ? ' (forced refresh)' : ''}`);
 
     // Preserve existing real sources (non-noMatch) as fallbacks so that transient
@@ -22538,13 +22670,22 @@ ${trackListXml}
       Object.entries(persistedSources).filter(([, v]) => v && !v.noMatch)
     );
 
-    const sources = {};
+    // A forced re-ask is one plug-in being asked again, not the others: their
+    // sources and no-match answers are not up for re-evaluation (the entry it
+    // writes at the end must not lose them), and must survive it.
+    const sources = forcedIds.size > 0 ? { ...persistedSources } : {};
 
     // Query enabled resolvers in priority order (using refs for current values)
     // Start with resolvers in priority order, then append any active resolvers not yet in the order
     const orderedIds = currentResolverOrder.filter(id => currentActiveResolvers.includes(id));
     const unorderedIds = currentActiveResolvers.filter(id => !orderedIds.includes(id));
+    // A forced re-ask asks one plug-in: fanning out to every enabled service
+    // over it costs a search per service (bounded only by RESOLVE_BUDGET_MS) and
+    // can end on a different service than the one that was playing. The forced
+    // ids are the ones missingResolvers accepted (active, playable, resolvable).
+    const forcedAsk = new Set(missingResolvers);
     const enabledResolvers = [...orderedIds, ...unorderedIds]
+      .filter(id => forcedIds.size === 0 || forcedAsk.has(id))
       .map(id => currentResolvers.find(r => r.id === id))
       .filter(Boolean);
 
@@ -22597,11 +22738,7 @@ ${trackListXml}
           else console.warn(`  ⚠️ ${resolver.name}: Rejecting the sourceUrl hint for "${track.title}"`);
         }
         if (!result) {
-          const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
-          result = pickResolveAnswer(answer, resolveTarget);
-          if (!result && answer && !Array.isArray(answer)) {
-            console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.title}" by "${artistName}"`);
-          }
+          result = await resolveAndPick(resolver, resolveTarget, config, { signal });
         }
 
         // Check abort before processing result
@@ -22617,21 +22754,15 @@ ${trackListXml}
           // picks with: search() + the shared matcher, unless the plug-in picks
           // itself (capabilities.resolvePicks — Bandcamp's streamability check,
           // SoundCloud's uploader rule), where only its resolve() knows.
-          const alternativeTarget = {
-            artist: artistName, title: track.title, album: track.album || null,
-            mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track),
-          };
-          const pickUnblocked = (list) => pickTrackMatch(
-            (Array.isArray(list) ? list : []).filter(r => !blockedIds.includes(getSourceId(r))),
-            artistName, track.title, alternativeTarget,
-          ) || null;
+          const isBlocked = (row) => blockedIds.includes(getSourceId(row));
           try {
             if (resolver.search && !resolver.capabilities?.resolvePicks) {
-              result = pickUnblocked(await resolver.search(`${artistName} ${track.title}`, config));
+              const startedAt = Date.now();
+              const found = await resolver.search(`${artistName} ${track.title}`, config);
+              const picked = pickTrackMatch((Array.isArray(found) ? found : []).filter(r => !isBlocked(r)), artistName, track.title, resolveTarget);
+              result = await confirmPick(resolver, picked, config, { startedAt, signal });
             } else if (resolver.resolve) {
-              const answer = await resolver.resolve(artistName, track.title, track.album || null, config);
-              const picked = pickResolveAnswer(answer, alternativeTarget);
-              result = picked && !blockedIds.includes(getSourceId(picked)) ? picked : pickUnblocked(answer);
+              result = await resolveAndPick(resolver, resolveTarget, config, { exclude: isBlocked, signal });
             }
             if (signal?.aborted) return;
             if (result) {
@@ -25059,7 +25190,7 @@ ${tracks}
 
   // Save playlist to local storage (electron-store)
   const savePlaylistToStore = async (playlist) => {
-    if (!playlist || !playlist.id) return;
+    if (!playlist || !playlist.id || restoreInProgressRef.current) return;
 
     // Hosted XSPF: title and creator overrides also go on the reload list, so
     // the launch reload keeps them. Track edits are saved like any playlist's
@@ -25109,17 +25240,13 @@ ${tracks}
     }
     playlist = stamped;
 
-    // Invalidate playlist cover cache when tracks change
-    // This ensures the 2x2 cover grid regenerates with new tracks
-    if (playlistCoverCache.current[playlist.id]) {
-      delete playlistCoverCache.current[playlist.id];
-      // Also clear from UI state so it re-fetches
-      setAllPlaylistCovers(prev => {
-        const updated = { ...prev };
-        delete updated[playlist.id];
-        return updated;
-      });
-    }
+    // The 2x2 mosaic is not dropped here. A track change moves
+    // tracksChangedAt (stamped above), which makes the cached mosaic stale
+    // and gives the cover loop a new attempt key, so it is fetched again and
+    // the old one stays up until then (lib/playlist-cover-queue.js). Dropping
+    // it on every save blanked Daily Brew on Home: a save that only records
+    // its mirrors keeps tracksChangedAt, so the loop had already tried it and
+    // never asked again.
 
     try {
       // Generate XSPF content for the playlist
@@ -27815,6 +27942,76 @@ Return ONLY the JSON array, no other text.`;
     })) return;
     loadHistoryMixes();
   };
+
+  // Jump back in's albums from your listens (#1811): an album you started on
+  // another device, or in another player that scrobbles, worked out from your
+  // recent listens on every history source you're signed in to
+  // (lib/listened-albums.js). Only a run this device's record doesn't already
+  // know gets its track list fetched, in MusicBrainz's background lane; the
+  // entries go to useRecentContexts, which merges them into the record. Home
+  // runs it on each visit, at most once per 10 minutes after a load that
+  // answered (the recommendations throttle).
+  const [listenedAlbumEntries, setListenedAlbumEntries] = useState(null);
+  const listenedAlbumsLoadAtRef = useRef(0);
+  const listenedAlbumsLoadingRef = useRef(false);
+  const listenedAlbumsSourcesRef = useRef(null);
+  const recentContextsRef = useRef([]);
+  // The sources and accounts a load asked: a change (the plug-ins finished
+  // loading, you signed in) loads again without waiting out the throttle.
+  const listenedAlbumSourcesKey = (sources) => sources
+    .map(p => `${p.id}:${(metaServiceConfigsRef.current?.[p.id] || {}).username || ''}`).join('|');
+  const loadHomeListenedAlbums = async () => {
+    const sources = historySourcesFor();
+    if (sources.length === 0) return;
+    const sourcesKey = listenedAlbumSourcesKey(sources);
+    if (listenedAlbumsLoadingRef.current) return;
+    if (sourcesKey === listenedAlbumsSourcesRef.current && !shouldLoadHomeRecommendations({
+      loading: false,
+      loadStarted: true,
+      lastFullLoadAt: listenedAlbumsLoadAtRef.current,
+      now: Date.now(),
+    })) return;
+    listenedAlbumsLoadingRef.current = true;
+    try {
+      const { answers, failed } = await askEach(sources, (p) => askRecentListens(p.id, { limit: 50 }));
+      if (failed) return;
+      const listens = mergeRecentListens(answers);
+      // The song playing now: Last.fm marks it among the listens;
+      // ListenBrainz answers it apart (getNowPlaying).
+      let nowPlaying = listens.find(l => l.nowPlaying) || null;
+      for (const p of nowPlaying ? [] : sources) {
+        try {
+          const playing = await resolverLoaderRef.current.getNowPlaying(p.id, {}, await configForSimilar(p.id));
+          if (playing) { nowPlaying = { ...playing, playedAt: null, nowPlaying: true }; break; }
+        } catch (e) { /* the listens alone still work */ }
+      }
+      const now = Date.now();
+      // The album playing here now is this device's own record.
+      const playingHere = recentContextKey(currentTrackRef.current?._playbackContext, currentTrackRef.current);
+      const runs = runsToLookUp(albumRunsFromListens(listens, { nowPlaying, now }), recentContextsRef.current)
+        .filter(run => run.key !== playingHere);
+      const entries = [];
+      for (const run of runs) {
+        const list = await loadAlbumTrackList({ artist: run.artist, title: run.album, background: true }).catch(() => null);
+        if (!list || list.tracks.length === 0) continue;
+        // Jump back in's Play loads the same list (fetchAlbumTracksByName).
+        const cacheKey = `${run.artist}-${run.album}`.toLowerCase();
+        if (!topAlbumTracksCache.current[cacheKey]) topAlbumTracksCache.current[cacheKey] = list.tracks;
+        const entry = albumEntryFromListens(run, list.tracks, now);
+        if (entry) entries.push(entry);
+      }
+      listenedAlbumsLoadAtRef.current = Date.now();
+      listenedAlbumsSourcesRef.current = sourcesKey;
+      if (entries.length > 0) {
+        console.log(`⏯️ Albums in progress from your listens: ${entries.length}`);
+        setListenedAlbumEntries(entries);
+      }
+    } catch (error) {
+      console.warn('⏯️ Albums in progress from your listens failed:', error?.message || error);
+    } finally {
+      listenedAlbumsLoadingRef.current = false;
+    }
+  };
   // The provider set or an account changed after a load ran (the plugins
   // finished loading, a resolver was turned on or off or uninstalled, the
   // ListenBrainz user changed): load again, on the two pages that show or use
@@ -27824,6 +28021,13 @@ Return ONLY the JSON array, no other text.`;
     if (activeView !== 'home' && activeView !== 'recommendations') return;
     if (historyMixProviderKey(historyMixProviders()) === historyMixProviderKeyRef.current) return;
     loadHistoryMixes();
+  }, [activeView, cacheLoaded, loadedResolvers, activeResolvers, metaServices, metaServiceConfigs]);
+  // The same for Jump back in's albums from your listens: Home's first load
+  // can run before the history plug-ins have loaded (no source yet), and a
+  // sign-in changes the sources. Unchanged sources stay throttled.
+  useEffect(() => {
+    if (!cacheLoaded || activeView !== 'home') return;
+    loadHomeListenedAlbums();
   }, [activeView, cacheLoaded, loadedResolvers, activeResolvers, metaServices, metaServiceConfigs]);
 
   // "Load more" for a titled section whose provider can paginate
@@ -28369,7 +28573,10 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
   //   skipMusicBrainz: a service's album id MusicBrainz will never know
   // Returns { tracks, source: 'musicbrainz' | <resolverId>, artist, title },
   // or null. artist/title are MusicBrainz's names when it matched by search.
-  const loadAlbumTrackList = async ({ artist, title, albumArt = null, releaseGroupId = null, catalog = null, preferResolverId = null, skipMusicBrainz = false }) => {
+  // `background`: a lookup nobody clicked for (Jump back in's albums from your
+  // listens, #1811): MusicBrainz's background lane only, never the catalogs.
+  const loadAlbumTrackList = async ({ artist, title, albumArt = null, releaseGroupId = null, catalog = null, preferResolverId = null, skipMusicBrainz = false, background = false }) => {
+    const mbFetch = background ? (url, init) => fetch(url, { ...(init || {}), mbBackground: true }) : undefined;
     const toTracks = (entries) => entries.map(e => ({
       ...playableAlbumTrack({
         position: e.position,
@@ -28426,7 +28633,7 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
           const query = encodeURIComponent(`${artist} ${title}`);
           const searchResp = await fetch(
             `https://musicbrainz.org/ws/2/release-group?query=${query}&limit=5&fmt=json`,
-            { headers: { 'User-Agent': 'Parachord/1.0.0 (https://github.com/harmonix)' } }
+            { headers: { 'User-Agent': 'Parachord/1.0.0 (https://github.com/harmonix)' }, ...(background ? { mbBackground: true } : {}) }
           );
           if (!searchResp.ok) return null;
           const match = pickReleaseGroup((await searchResp.json())['release-groups'], artist, title);
@@ -28441,8 +28648,8 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
       // A group already opened answers from the cache; otherwise one request
       // (the browse carries the track list).
       const details = hasCurrentAlias(releaseDetailsCache.current[rgId])
-        ? await fetchReleaseDetails(rgId)
-        : await fetchReleaseGroupDetails(rgId);
+        ? await fetchReleaseDetails(rgId, mbFetch)
+        : await fetchReleaseGroupDetails(rgId, mbFetch);
       if (!details.ok) return null;
       return { tracks: toTracks(entriesFromMusicBrainzRelease(await details.json())), source: 'musicbrainz', ...(matched || {}) };
     };
@@ -28459,7 +28666,7 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
     };
 
     const mbSide = () => fromMusicBrainz().catch(e => { console.warn(`📀 Album tracks: MusicBrainz failed for "${title}":`, e?.message || e); return null; });
-    const catalogSide = () => fromCatalogs().catch(e => { console.warn(`📀 Album tracks: catalogs failed for "${title}":`, e?.message || e); return null; });
+    const catalogSide = () => (background ? Promise.resolve(null) : fromCatalogs()).catch(e => { console.warn(`📀 Album tracks: catalogs failed for "${title}":`, e?.message || e); return null; });
     // MusicBrainz's answer already cached: it lands at once, so the catalogs
     // are only asked if it turns out empty.
     const mbCached = !skipMusicBrainz && isMusicBrainzId(releaseGroupId) && !!cachedReleaseDetails(releaseGroupId);
@@ -28483,9 +28690,11 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
   // both callers). By default the suggestions on screen stay until the user
   // presses Refresh; with "Refresh Shuffleupagus suggestions on every visit"
   // on, each visit to Home or the Recommendations page fetches a new batch,
-  // keeping cached/previous results visible until it arrives. Either way the
-  // view fetches when it has no albums to show.
-  const fetchAiRecommendations = async () => {
+  // keeping cached/previous results visible until it arrives. The visit's own
+  // fetch is automatic; a press passes `manual`, which is the only caller that
+  // gets told what happened (a press with nothing to show for it otherwise
+  // reads as a dead button).
+  const fetchAiRecommendations = async ({ manual = false } = {}) => {
     if (aiSuggestionsRefreshing.current) return; // Already fetching
     const chatServices = getChatServices();
     const hasEnabledChat = chatServices.some(isServiceEnabled);
@@ -28507,13 +28716,21 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
     // so cached albums (with art) stay visible the entire time instead of being
     // cleared on the first fresh album arrival.
     const freshAlbums = [];
+    const freshArtists = [];
     const onUpdate = ({ artists, newAlbum }) => {
       if (artists) {
-        // Artists arrived — replace cached artists with fresh ones
-        setHomeData(prev => ({
-          ...prev,
-          aiRecommendations: { ...(prev.aiRecommendations || { albums: [] }), artists }
-        }));
+        // Artists arrive before the albums have passed their MusicBrainz
+        // checks. An answer with none new (every name was suggested before,
+        // or the model returned none) leaves the batch's artists alone: the
+        // albums below follow the same rule, and a Refresh the user pressed
+        // must not empty a row it cannot refill.
+        freshArtists.push(...artists);
+        if (artists.length > 0) {
+          setHomeData(prev => ({
+            ...prev,
+            aiRecommendations: { ...(prev.aiRecommendations || { albums: [] }), artists }
+          }));
+        }
       }
       if (newAlbum) {
         // Accumulate — don't push to state yet (cached albums stay visible)
@@ -28543,14 +28760,27 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
         return { ...prev, aiRecommendations: null };
       });
     }
+    // A press is the one path with a person waiting on it: say what came of
+    // it, since a refresh that changed nothing is otherwise indistinguishable
+    // from a button that does nothing.
+    if (manual) {
+      if (!result) {
+        // "Finish": the artists land before the albums are validated, so a
+        // failure this late leaves the new artists beside the old albums.
+        showToast('Couldn’t finish getting new suggestions. Try again in a bit.', 'error');
+      } else if (freshAlbums.length === 0 && freshArtists.length === 0) {
+        showToast('Shuffleupagus had nothing new to suggest. Try again in a bit.');
+      }
+    }
   };
 
   // Load AI suggestions when HOME or the RECOMMENDATIONS view is active and an
   // AI plugin is enabled. By default the suggestions on screen stay until the
-  // user presses Refresh; with "Refresh Shuffleupagus suggestions on every
-  // visit" on, each visit fetches a new batch, keeping cached/previous results
-  // visible until it arrives. Either way the view fetches when it has no
-  // albums to show (no Refresh button).
+  // user presses Refresh (the button in the Recommendations page's filter
+  // bar); with "Refresh Shuffleupagus suggestions on every visit" on, each
+  // visit fetches a new batch, keeping cached/previous results visible until
+  // it arrives. Either way the view fetches when it has no albums to show,
+  // which is what covers a page with nothing on it and nothing to press.
   useEffect(() => {
     if ((activeView !== 'home' && activeView !== 'recommendations') || !cacheLoaded) return;
     if (!shouldAutoRefreshHomeSuggestions({
@@ -29453,14 +29683,10 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
 
       try {
         const config = await getResolverConfig(resolverId);
-        const answer = await resolver.resolve(track.artist, track.name, null, config);
-        const resolved = pickResolveAnswer(answer, {
+        const resolved = await resolveAndPick(resolver, {
           artist: track.artist, title: track.name, album: track.album,
           mbid: track.mbid || track.recordingMbid, isrc: pickTrackIsrc(track),
-        });
-        if (!resolved && answer && !Array.isArray(answer)) {
-          console.warn(`  ⚠️ ${resolver.name}: Rejecting "${answer.title}" by "${answer.artist}" — does not match "${track.name}" by "${track.artist}"`);
-        }
+        }, config, { askAlbum: null });
 
         if (resolved) {
           // Score the result the same way the rest of the resolution paths do.
@@ -30040,9 +30266,7 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
         return;
       }
       const context = { type: 'friend', name, tab: 'topTracks' };
-      const [first, ...rest] = tracks;
-      setQueueWithContext(rest, context, true);
-      handlePlay({ ...first, _playbackContext: context });
+      playTrackCollection(tracks, context);
     } catch (error) {
       console.error('Failed to play listener top tracks:', error);
       setTrackLoading(false);
@@ -31551,10 +31775,7 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
       if (tracks.length === 0) return;
       setTrackLoading(true);
       const context = { type: 'playlist', id: playlist.id, name: playlist.title };
-      const [first, ...rest] = tracks;
-      // The first track carries the context so queue navigation works.
-      setQueueWithContext(rest, context, true);
-      handlePlay({ ...first, _playbackContext: context });
+      playTrackCollection(tracks, context);
     },
     onQueue: () => {
       const tracks = playlistTracksWithIds(playlist);
@@ -31609,6 +31830,34 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
   // asks this; it reads the loader at call time, so once is enough).
   useEffect(() => { setSellerColorLookup(getServiceColor); }, []);
 
+  // Resolve top-tracks rows through resolveTrack in the background so every
+  // active service is queried alongside any pre-attached source (missingResolvers
+  // asks only the other services, same path a Spotify-synced playlist row takes).
+  // firstTrack with empty sources is already resolved immediately by handlePlay;
+  // firstTrack with a pre-attached source still resolves in the background so it
+  // gains the user's other services while starting playback from what it has.
+  const resolveTopTracks = (rows, artistName, { includeFirst = true } = {}) => {
+    const hasPreAttached = (t) => t?.sources && Object.keys(t.sources).length > 0;
+    rows.forEach((track, idx) => {
+      if (idx === 0 && !includeFirst && !hasPreAttached(track)) return;
+      Promise.resolve(resolveTrack(track, track.artist || artistName, { isQueueResolution: true }))
+        .then((found) => {
+          if (idx !== 0 || !found || typeof found !== 'object') return;
+          setCurrentTrack(prev => {
+            if (!prev || prev.id !== track.id) return prev;
+            const merged = mergeFoundSources(prev.sources, found);
+            if (Object.keys(merged).length === Object.keys(prev.sources || {}).length) return prev;
+            return { ...prev, sources: merged };
+          });
+        })
+        .catch(() => {});
+    });
+  };
+
+  // A list reordered so the track a Play started on comes first, the rest in
+  // their order: resolveTopTracks treats row 0 as the one playing.
+  const startFirst = (rows, start) => (start > 0 ? [rows[start], ...rows.filter((_, i) => i !== start)] : rows);
+
   const playArtistTopTracks = async (artist) => {
     const name = typeof artist === 'string' ? artist : artist?.name;
     if (!name) return;
@@ -31616,20 +31865,23 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
     const { tracks, failed } = await findArtistTopTracks(artist);
     if (tracks.length > 0) {
       const context = { type: 'artist', name };
-      const [firstTrack, ...remainingTracks] = tracks;
-      setQueueWithContext(remainingTracks, context, true);
-      handlePlay({ ...firstTrack, _playbackContext: context });
+      // With shuffle on the list starts on a random track (#1761), so the
+      // background resolve is told which one handlePlay is already resolving.
+      const start = playTrackCollection(tracks, context);
+      resolveTopTracks(startFirst(tracks, start), name, { includeFirst: false });
     } else {
       setTrackLoading(false);
       showToast(failed ? `Couldn’t load ${name}’s top tracks. Try again.` : `No top tracks found for ${name}`, 'error');
     }
   };
 
-  // An artist's top tracks from every plug-in that lists them
-  // (capabilities.artistTopTracks, #1539 step 2): the first non-empty list in
-  // the user's order, never a merge, since each is ranked by its own
-  // service's plays. `artist` is a name or { name, mbid }; without an MBID the
-  // MBID mapper's cache may know it (ListenBrainz asks by MBID).
+  // An artist's top tracks from plug-ins that list them
+  // (capabilities.artistTopTracks, #1539 step 2): meta-services (Last.fm,
+  // ListenBrainz) first and content plug-ins after them, asked one at a time
+  // (askInTurn) until one returns a non-empty list — never a merge, and never
+  // hitting a content plug-in's web session when Last.fm or ListenBrainz
+  // already answered. `artist` is a name or { name, mbid }; without an MBID
+  // the MBID mapper's cache may know it (ListenBrainz asks by MBID).
   // Resolves to { tracks, source, failed }: `failed` when no plug-in answered.
   const findArtistTopTracks = async (artist, limit = 10) => {
     const name = typeof artist === 'string' ? artist : artist?.name;
@@ -31637,16 +31889,17 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
     const mbid = (typeof artist === 'object' && artist?.mbid) || getArtistMbidFromMapperCache(name) || undefined;
     const loader = resolverLoaderRef.current;
     try {
-      const { answers, failed } = await askEach(similarProvidersFor('artistTopTracks'),
-        async (p) => loader.getArtistTopTracks(p.id, { name, mbid, limit }, await configForSimilar(p.id)));
-      const first = firstAnswer(answers);
-      if (!first) {
+      const { answer, failed } = await askInTurn(similarProvidersFor('artistTopTracks'),
+        async (p) => loader.getArtistTopTracks(p.id, { name, mbid, limit }, await configForSimilar(p.id)),
+        { accept: (v) => Array.isArray(v) && v.length > 0 }
+      );
+      if (!answer) {
         console.log(`🎤 No top tracks for "${name}"${failed ? ': no plug-in answered' : ''}`);
         return { tracks: [], source: null, failed };
       }
       const slug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const tracks = first.items.slice(0, limit).map((t, index) => ({
-        id: `${first.id}-${slug(name)}-${slug(t.title)}-${index}`,
+      const tracks = answer.value.slice(0, limit).map((t, index) => ({
+        id: `${answer.id}-${slug(name)}-${slug(t.title)}-${index}`,
         title: t.title,
         artist: t.artist || name,
         album: t.album || '',
@@ -31654,10 +31907,19 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
         playCount: Number(t.listens) || 0,
         position: index + 1,
         ...(t.mbid ? { mbid: t.mbid } : {}),
-        sources: {} // Empty sources triggers on-demand resolution in handlePlay
+        // A plug-in that ranks its OWN catalogue can hand back the source
+        // record for each row (the contract's optional `source`, the same
+        // shape the loves import carries): the track plays from that plug-in
+        // at once instead of costing a resolution pass over a list the service
+        // itself just ranked. Anything else — a plug-in that only knows names
+        // and titles — leaves it empty, and handlePlay resolves on demand,
+        // which is every other implementor's behaviour (Last.fm, ListenBrainz).
+        sources: t.source && typeof t.source === 'object' && !Array.isArray(t.source)
+          ? { [answer.id]: { ...t.source } }
+          : {}
       }));
-      console.log(`🎤 ${tracks.length} top tracks for "${name}" from ${first.id}`);
-      return { tracks, source: first.id, failed: false };
+      console.log(`🎤 ${tracks.length} top tracks for "${name}" from ${answer.id}`);
+      return { tracks, source: answer.id, failed: false };
     } catch (error) {
       console.error('Failed to fetch artist top tracks:', error?.message || error);
       return { tracks: [], source: null, failed: true };
@@ -32104,7 +32366,10 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
       if (queueTrack.id) {
         const resolvedSources = trackSources[queueTrack.id];
 
-        if (resolvedSources && Object.keys(resolvedSources).length > Object.keys(queueTrack.sources || {}).length) {
+        if (resolvedSources && (
+          Object.keys(resolvedSources).length > Object.keys(queueTrack.sources || {}).length ||
+          Object.keys(resolvedSources).some(k => !k.startsWith('__') && !queueTrack.sources?.[k])
+        )) {
           hasUpdates = true;
           return { ...queueTrack, sources: { ...queueTrack.sources, ...resolvedSources } };
         }
@@ -33106,6 +33371,7 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
   useEffect(() => {
     // Start polling for hosted playlist updates (every 5 minutes)
     const pollHostedPlaylists = async () => {
+      if (restoreInProgressRef.current) return;
       // Hosted tracklist documents only. A provider playlist page (Spotify,
       // Apple Music, Amazon — kept via sourceUrl for provenance/refresh) is
       // not an XSPF: its fetched HTML never matches the stored XSPF, so every
@@ -33168,7 +33434,7 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
   useEffect(() => {
     let running = false;
     const refreshServiceLinks = async () => {
-      if (running) return;
+      if (running || restoreInProgressRef.current) return;
       running = true;
       try {
         if (resolversInitRef.current) {
@@ -33692,11 +33958,15 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
       if (tokenCheck.verdict === 'rejected') {
         // Every stored token is dead: drop them all, so MusicKit JS starts
         // signed out and nothing counts the account as connected on them.
-        AppleMusicUserToken.clearMusicKitTokenSlots(localStorage);
-        localStorage.removeItem('musickit_user_token');
+        // Every copy: the app's, the harvested sign-in and MusicKit's (the
+        // harvested one used to stay and was offered again at every launch).
+        AppleMusicUserToken.clearStoredUserTokens(localStorage);
         if (window.electron?.store) {
           await window.electron.store.delete('applemusic_user_token').catch(() => {});
         }
+        // And Apple's own sign-in in the shared session, or the sign-in
+        // window takes the same dead token back and closes (2026-12).
+        await window.electron?.musicKit?.clearSignIn?.().catch(() => {});
       }
       const userToken = localStorage.getItem('musickit_user_token') || '';
       // The app's copy is the one of record: put it in MusicKit JS's own slot
@@ -33930,6 +34200,18 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
 
     if (!tryNativeFirst) {
       // Non-macOS, or no native helper available. Use the auth-window flow.
+      // It needs MusicKit JS, and MusicKit JS needs a developer token: without
+      // one the sign-in "worked", the app reloaded, and nothing could connect,
+      // with no word why (a copy run from source has no key, 2026-12). Say so
+      // instead of opening the window.
+      if (!developerToken) {
+        showConfirmDialog({
+          type: 'error',
+          title: 'Couldn’t connect to Apple Music',
+          message: 'This copy of Parachord has no MusicKit developer token, so it can’t sign in to Apple Music. Release builds of Parachord include one, so you don’t need your own there. To sign in from this copy, add a token under Advanced in Settings › Plug-Ins › Apple Music.'
+        });
+        return;
+      }
       if (await tryAuthWindowFlow()) return;
       // Fell through — the user cancelled or there was an error; the helper
       // already toasted. Don't error-dialog over that.
@@ -34055,23 +34337,9 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
               console.log('[Sync] Apple Music re-authenticated with sync enabled, triggering immediate sync');
               // Re-auth catch-up — user just reconnected, treat as full sync
               // so they don't have to wait 4-5 background cycles (parachord#800).
+              const syncSince = collectionSaveCount();
               window.electron.sync.start('applemusic', { settings: syncSettings.applemusic, fullSync: true }).then(result => {
-                if (result?.success && result.collection) {
-                  const incoming = {
-                    tracks: result.collection.tracks || [],
-                    albums: result.collection.albums || [],
-                    artists: result.collection.artists || []
-                  };
-                  setCollectionData(prev => {
-                    const netLoss = (prev.tracks?.length || 0) - incoming.tracks.length;
-                    const lossRatio = prev.tracks?.length > 0 ? netLoss / prev.tracks.length : 0;
-                    if (netLoss > 50 && lossRatio > 0.1) {
-                      console.warn(`[Sync] Skipping UI update after re-auth: likely incomplete API response`);
-                      return prev;
-                    }
-                    return incoming;
-                  });
-                }
+                if (result?.success) applySyncChanges(result.changes, { since: syncSince });
               }).catch(err => console.error('[Sync] Post-auth Apple Music sync failed:', err));
             }
           }).catch(() => {});
@@ -34133,8 +34401,10 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
   const disconnectAppleMusic = async () => {
     setAppleMusicConnected(false);
 
-    // Clear MusicKit JS user token
-    localStorage.removeItem('musickit_user_token');
+    // Clear every stored user token: the app's copy, the harvested sign-in
+    // and MusicKit's own. Leaving the harvested one let the next launch adopt
+    // it and sign straight back in.
+    AppleMusicUserToken.clearStoredUserTokens(localStorage);
 
     // Sign out of MusicKit JS
     const musicKitWeb = window.getMusicKitWeb ? window.getMusicKitWeb() : null;
@@ -34162,6 +34432,15 @@ Variety guidance: ${theme} Be creative and surprising — avoid defaulting to th
     if (window.electron?.store) {
       await window.electron.store.set('applemusic_authorized', false);
       await window.electron.store.delete('applemusic_user_token');
+    }
+
+    // Apple's sign-in in the shared session (cookies and Apple Music's own
+    // origins). Without this the next Sign in found the old cookie and took
+    // the same account back without showing Apple's sign-in form.
+    try {
+      await window.electron?.musicKit?.clearSignIn?.();
+    } catch (e) {
+      console.log('[AppleMusic] Clearing the Apple sign-in failed:', e);
     }
 
     // Its sources leave every track, and it leaves both active lists.
@@ -34507,23 +34786,9 @@ useEffect(() => {
             console.log('[Sync] Spotify re-authenticated with sync enabled, triggering immediate sync');
             // Re-auth catch-up — user just reconnected, treat as full sync
             // (parachord#800).
+            const syncSince = collectionSaveCount();
             window.electron.sync.start('spotify', { settings: syncSettings.spotify, fullSync: true }).then(result => {
-              if (result?.success && result.collection) {
-                const incoming = {
-                  tracks: result.collection.tracks || [],
-                  albums: result.collection.albums || [],
-                  artists: result.collection.artists || []
-                };
-                setCollectionData(prev => {
-                  const netLoss = (prev.tracks?.length || 0) - incoming.tracks.length;
-                  const lossRatio = prev.tracks?.length > 0 ? netLoss / prev.tracks.length : 0;
-                  if (netLoss > 50 && lossRatio > 0.1) {
-                    console.warn(`[Sync] Skipping UI update after re-auth: likely incomplete API response`);
-                    return prev;
-                  }
-                  return incoming;
-                });
-              }
+              if (result?.success) applySyncChanges(result.changes, { since: syncSince });
             }).catch(err => console.error('[Sync] Post-auth sync failed:', err));
           }
         }).catch(() => {});
@@ -34777,7 +35042,10 @@ useEffect(() => {
   // as before: suppress external updates via seekingRef, seek per active engine,
   // re-allow updates 1s after the last drag movement.
   const handleSeek = useCallback(async (newPosition) => {
-    if (browserPlaybackActive || !currentTrack) return;
+    const fromMpris = mprisSeekPendingRef.current;
+    mprisSeekPendingRef.current = false;
+    if (browserPlaybackActive || isExternalPlayback || !currentTrack) return;
+    const seekStartedAt = Date.now();
     // A track that isn't loaded yet (a restored queue's first track, or one a
     // failed play left in the playbar) has no engine to seek: the seek moves
     // where Play will start (#1319, as on mobile).
@@ -34816,11 +35084,8 @@ useEffect(() => {
       }
       seekEl.currentTime = newPosition;
     }
-    // Apple Music (native MusicKit, MusicKit JS, or preview audio)
+    // Apple Music (native MusicKit or MusicKit JS)
     if (activeResolver === 'applemusic') {
-      if (window._appleMusicPreviewAudio && !window._appleMusicPreviewAudio.paused) {
-        window._appleMusicPreviewAudio.currentTime = newPosition;
-      }
       // Reset interpolation baseline so the bar holds the dragged position until the next poll
       appleMusicProgressBaselineRef.current = { progress: newPosition, timestamp: Date.now(), isPlaying: true };
       if (window.electron?.musicKit?.seek) {
@@ -34849,12 +35114,23 @@ useEffect(() => {
       }
       // Same re-anchor for the MPRIS surfaces (native player + the
       // embedded-player mirror's cached position): once per drag gesture,
-      // with the settled position.
-      if (currentTrackRef.current === currentTrack && window.electron?.mpris?.updatePosition) {
-        window.electron.mpris.updatePosition(newPosition).catch(() => {});
+      // with the settled position. Skipped when the seek originated from
+      // MPRIS, which already pushed the target position immediately so
+      // clients see Seeked without a 1s lag (re-pushing newPosition 1s
+      // later would rewind an advancing clock by 1s).
+      if (!fromMpris && currentTrackRef.current === currentTrack && window.electron?.mpris?.updatePosition) {
+        let settledPos = newPosition;
+        if (seekEl && Number.isFinite(seekEl.currentTime)) {
+          settledPos = seekEl.currentTime;
+        } else if (isPlayingRef.current) {
+          const dur = playbackDurationSeconds(null, currentTrack);
+          const est = newPosition + Math.max(0, (Date.now() - seekStartedAt) / 1000);
+          settledPos = dur > 0 ? Math.min(est, dur) : est;
+        }
+        mprisPositionSyncRef.current.onExplicitSeek(settledPos);
       }
     }, 1000);
-  }, [currentTrack, browserPlaybackActive, discordPresenceEnabled]);
+  }, [currentTrack, browserPlaybackActive, isExternalPlayback, discordPresenceEnabled]);
   handleSeekRef.current = handleSeek;
 
   const formatTimeAgo = (timestamp) => {
@@ -34901,7 +35177,7 @@ useEffect(() => {
   // ARTIST_PAGE_HANDLERS in artist-page.js).
   const artistPageHandlers = useStableHandlers({
     addToQueue, copyParachordLink, fetchArtistData, fetchReleaseData, getArtistBio,
-    getArtistTopTracks, getRelatedArtists, handlePlay,
+    getArtistTopTracks, getRelatedArtists, handlePlay, playTrackCollection,
     handlePlaylistDragEnd, handleSearchInput, loadArtistConcerts, openAlbumVersions,
     pickArtistBioSource, playArtistTopTracks, prefetchReleaseTracks, getServiceColor, reprioritizeAlbumArtQueue, resolveRelatedArtistImages,
     retryReleaseLoad, selectAlbumVersion, setQueueWithContext,
@@ -35085,7 +35361,7 @@ useEffect(() => {
 
   const playlistViewPageHandlers = useStableHandlers({
     addToQueue, copyParachordLink, deletePlaylistLocally, fetchArtistData,
-    getPlaylistMirrorTargets, handleExportPlaylist, handlePlay, handlePlaylistDragEnd,
+    getPlaylistMirrorTargets, handleExportPlaylist, handlePlay, handlePlaylistDragEnd, playTrackCollection,
     linkUpdateMode, markPlaylistAsLocallyModified, moveInEditedPlaylist, navigateTo,
     refreshHostedPlaylist, savePlaylistToStore, saveServicePlaylist, setPlaylistUpdateMode, setQueueWithContext,
     keepSelectedTwinBoth, openSelectedTwinDialog,
@@ -35193,15 +35469,45 @@ useEffect(() => {
   // plays with (playlistPlaybackContext of the same record), so "Playing
   // from" in the queue reopens the playlist (#1653); it used to carry only
   // the name, and the click did nothing.
-  const playServicePlaylist = async (item, context) => {
+  // `options.resume`: Jump back in's unfinished mix (playTrackCollection).
+  const playServicePlaylist = async (item, context, options) => {
     if (!item || !item.url) return;
     setTrackLoading(true);
     try {
       const tracks = await recommendationPlaylistTracks(item);
-      playTrackCollection(tracks, context || playlistPlaybackContext(servicePlaylistRecord(item)));
+      playTrackCollection(tracks, context || playlistPlaybackContext(servicePlaylistRecord(item)), options);
     } catch (error) {
       setTrackLoading(false);
       showToast(error?.message || `Could not load ${item.name}`, 'error');
+    }
+  };
+  // The tracks of a playlist you haven't saved, from the reference its context
+  // carries (lib/playlist-context.js playlistRef): a ListenBrainz one's by its
+  // id, any other's by its link through the plug-in registry, the lookups
+  // "Playing from" reopens it with. None is a failed lookup, so it throws.
+  // Home asks as it first paints, before the plug-ins have loaded, when no
+  // link has a service yet, so a link waits for them.
+  const playlistReferenceTracks = async (ref) => {
+    if (!ref.listenbrainzId) await resolversInitRef.current;
+    const tracks = ref.listenbrainzId
+      ? await loadWeeklyJamTracks(ref.listenbrainzId)
+      : await recommendationPlaylistTracks({ url: ref.sourceUrl, name: ref.title });
+    if (!tracks || tracks.length === 0) throw userError('Couldn’t load this playlist’s tracks. Try again.');
+    return tracks;
+  };
+  // Play a playlist you haven't saved from its reference (Jump back in's
+  // playlist tile, #1768).
+  // `context` is the one it was played under, so the record keeps one entry.
+  const playPlaylistReference = async (ref, context, options) => {
+    if (!ref) return;
+    setTrackLoading(true);
+    try {
+      const tracks = await playlistReferenceTracks(ref);
+      playTrackCollection(tracks, context, options);
+    } catch (error) {
+      setTrackLoading(false);
+      console.error('Couldn’t play an unsaved playlist:', error);
+      showToast(errorText(error, 'Couldn’t load this playlist. Try again.'), 'error');
     }
   };
   const queueServicePlaylist = async (item, context) => {
@@ -35360,6 +35666,17 @@ useEffect(() => {
     () => getChatServices().some(isServiceEnabled),
     [metaServices, metaServiceConfigs, loadedResolvers]
   );
+  // Whether the Shuffleupagus suggestions can be asked for at all: a chat
+  // plug-in is on AND "Share my data" is on, the two gates
+  // fetchAiRecommendations checks itself. The Recommendations page's Refresh
+  // renders only when this is true: with no AI plug-in on, or sharing off, a
+  // press could only ever be a no-op. (Both are toggled in Settings, so the
+  // one-render lag between this memo's state and the fetch's ref cannot be
+  // reached by a click on this page.)
+  const aiSuggestionsAvailable = useMemo(
+    () => homeChatAvailable && aiIncludeHistory,
+    [homeChatAvailable, aiIncludeHistory]
+  );
   // What's playing and what's queued, by playback context: Jump back in
   // leaves out a tile that would repeat either. The queued context is the
   // first one in the queue; its object is shared by every track tagged with
@@ -35372,6 +35689,11 @@ useEffect(() => {
     () => ({ playing: playbackContext || null, queued: homeQueuedContext }),
     [playbackContext, homeQueuedContext]
   );
+  // The playlists, albums and mixes you started and didn't finish (#1768,
+  // hooks/use-recent-contexts.js): Jump back in offers them first, and its
+  // Play picks up where you left off.
+  const recentContexts = useRecentContexts({ currentTrack, isPlaying, currentQueueRef, incoming: listenedAlbumEntries });
+  recentContextsRef.current = recentContexts;
   // The history mixes ("Made from your listening", and Jump back in's mix
   // tile): every provider's, round-robin in provider order, each naming its
   // service (resolverId, resolverName). Empty, the row hides.
@@ -35381,6 +35703,10 @@ useEffect(() => {
   const homeMixCoversTried = useRef(new Set());
   const homeMixCoverAttempts = useRef(new Map()); // { mixId: failed attempts }
   const [homeMixCoverRetry, setHomeMixCoverRetry] = useState(0);
+  // Jump back in's playlist tile when it's one you haven't saved: Home asks
+  // for its mosaic, and the same effect builds it (#1806).
+  const [homeUnsavedPlaylist, setHomeUnsavedPlaylist] = useState(null);
+  const requestPlaylistMosaic = (ref) => setHomeUnsavedPlaylist(prev => (prev && prev.id === ref.id ? prev : ref));
   const homeMixes = useMemo(
     () => withMixMosaics(flattenHistoryMixes(historyMixEntries), homeMixCovers),
     [historyMixEntries, homeMixCovers]
@@ -35388,42 +35714,49 @@ useEffect(() => {
   // Builds those mosaics while Home is showing, one mix at a time, after the
   // mixes have painted: the tracks come through lookupRecommendationPlaylist,
   // the lookup Play uses (so a Play right after reuses it), the covers through
-  // getPlaylistCovers (cached by playlist id). A lookup that fails (the
-  // network is often not ready in the first seconds after launch) is retried
-  // a minute later, up to 3 attempts; after that, or with no covers found,
-  // the mix keeps its placeholder for the session.
+  // getPlaylistCovers (cached by playlist id). Jump back in's unsaved playlist
+  // goes first, its tracks from playlistReferenceTracks, which its Play uses
+  // too. A lookup that fails (the network is often not ready in the first
+  // seconds after launch) is retried a minute later, up to 3 attempts; after
+  // that, or with no covers found, the card or tile keeps its placeholder for
+  // the session.
   useEffect(() => {
     if (activeView !== 'home') return;
-    const todo = mixesNeedingMosaic(homeMixes, homeMixCoversTried.current);
+    const todo = [
+      ...unsavedNeedingMosaic(homeUnsavedPlaylist, homeMixCoversTried.current),
+      ...mixesNeedingMosaic(homeMixes, homeMixCoversTried.current),
+    ];
     if (todo.length === 0) return;
     (async () => {
-      for (const mix of todo) {
-        if (homeMixCoversTried.current.has(mix.id)) continue;
-        homeMixCoversTried.current.add(mix.id);
+      for (const item of todo) {
+        if (homeMixCoversTried.current.has(item.id)) continue;
+        homeMixCoversTried.current.add(item.id);
         try {
-          const cached = playlistCoverCache.current[mix.id];
+          const cached = playlistCoverCache.current[item.id];
           let covers = cached && Array.isArray(cached.covers) && cached.covers.length > 0 ? cached.covers : null;
           if (!covers) {
-            const { tracks } = await lookupRecommendationPlaylist(mix);
-            covers = await getPlaylistCovers(mix.id, tracks);
+            const tracks = item.ref
+              ? await playlistReferenceTracks(item.ref)
+              : (await lookupRecommendationPlaylist(item)).tracks;
+            covers = await getPlaylistCovers(item.id, tracks);
           }
           if (covers && covers.length > 0) {
-            setHomeMixCovers(prev => ({ ...prev, [mix.id]: covers.slice(0, 4) }));
+            setHomeMixCovers(prev => ({ ...prev, [item.id]: covers.slice(0, 4) }));
           }
         } catch (err) {
-          const attempts = (homeMixCoverAttempts.current.get(mix.id) || 0) + 1;
-          homeMixCoverAttempts.current.set(mix.id, attempts);
-          console.warn(`[Home] No mosaic for mix "${mix.name}" (attempt ${attempts} of ${HOME_MIX_COVER_ATTEMPTS}):`, err?.message || err);
+          const attempts = (homeMixCoverAttempts.current.get(item.id) || 0) + 1;
+          homeMixCoverAttempts.current.set(item.id, attempts);
+          console.warn(`[Home] No mosaic for "${item.name}" (attempt ${attempts} of ${HOME_MIX_COVER_ATTEMPTS}):`, err?.message || err);
           if (attempts < HOME_MIX_COVER_ATTEMPTS) {
             setTimeout(() => {
-              homeMixCoversTried.current.delete(mix.id);
+              homeMixCoversTried.current.delete(item.id);
               setHomeMixCoverRetry(n => n + 1);
             }, HOME_MIX_COVER_RETRY_MS);
           }
         }
       }
     })();
-  }, [activeView, homeMixes, homeMixCoverRetry]);
+  }, [activeView, homeMixes, homeUnsavedPlaylist, homeMixCoverRetry]);
   // Each plugin's colour for Home's source chips, from the loader's whole
   // registry: ListenBrainz and Last.fm are meta services, so loadedResolvers
   // (content resolvers only) leaves their chips grey. Meta services load
@@ -35542,10 +35875,44 @@ useEffect(() => {
     navigateTo, noteSyncAuth,
   });
 
+  const handleFullRestoreStart = () => {
+    restoreInProgressRef.current = true;
+    backgroundSyncCancelledRef.current = true;
+    if (backgroundSyncInFlightRef.current.size > 0 && window.electron?.sync?.cancel) {
+      for (const pid of backgroundSyncInFlightRef.current) {
+        window.electron.sync.cancel(pid).catch(() => {});
+      }
+    }
+    trackSourcesSaverRef.current?.cancel?.();
+    if (collectionSourceSaveTimer.current) {
+      clearTimeout(collectionSourceSaveTimer.current);
+      collectionSourceSaveTimer.current = null;
+    }
+    pendingCollectionSourceUpdates.current = {};
+  };
+
+  const handleFullRestoreFailed = () => {
+    restoreInProgressRef.current = false;
+  };
+
+  const handlePlaylistRestoredFromBackup = async (playlistId) => {
+    try {
+      const fresh = await window.electron.playlists.load();
+      setPlaylists(fresh);
+      if (selectedPlaylistRef.current?.id === playlistId) {
+        const updated = fresh.find(p => p.id === playlistId);
+        if (updated) setSelectedPlaylist(updated);
+      }
+      setPlaylistSyncInfoNonce((n) => n + 1);
+    } catch (err) {
+      console.warn('Failed to reload playlists after backup restore:', err && err.message);
+    }
+  };
+
   // Stable function props for the memo'd SettingsPage (keys must
   // match SETTINGS_PAGE_HANDLERS in settings-page.js).
   const settingsPageHandlers = useStableHandlers({
-    confirmAsync, copyParachordLink, handleCleanupDuplicatePlaylists, handleInstallResolver, handleResolverDragEnd, handleResolverDragEnter, handleResolverDragLeave, handleResolverDragOver, handleResolverDragStart, handleResolverDrop, handleThemeChange, loadMarketplaceManifest, navigateBack, openSyncSetupModal, revertNwayMigration, showConfirmDialog, startNwayMigration,
+    confirmAsync, copyParachordLink, handleCleanupDuplicatePlaylists, handleFullRestoreFailed, handleFullRestoreStart, handleInstallResolver, handlePlaylistRestoredFromBackup, handleResolverDragEnd, handleResolverDragEnter, handleResolverDragLeave, handleResolverDragOver, handleResolverDragStart, handleResolverDrop, handleThemeChange, loadMarketplaceManifest, navigateBack, openSyncSetupModal, revertNwayMigration, showConfirmDialog, startNwayMigration,
   });
 
   // Stable function props for the memo'd Playbar (keys must
@@ -35745,7 +36112,7 @@ useEffect(() => {
   // the service-playlist functions it passes: a hook above their
   // declarations reads them in the TDZ.
   const recommendationsPageHandlers = useStableHandlers({
-    addServicePlaylistToPlaylist, albumCardActions, cachedServicePlaylistTracks, cancelRecommendationPlaylistPrefetch, copyParachordLink, fetchAlbumTracksFromMusicBrainz, fetchArtistData, handleCollectionAlbumClick, loadPlaylist, loadRecommendations, loadWeeklyJamTracks, navigateToFriend, observedRowRef, openServicePlaylist, playArtistTopTracks, playListenerTopTracks, playServicePlaylist, playTrackRow, prefetchRecommendationPlaylist, prefetchTopAlbumTracks, queueServicePlaylist, toggleRecommendationSection, trackRowDrag,
+    addServicePlaylistToPlaylist, albumCardActions, cachedServicePlaylistTracks, cancelRecommendationPlaylistPrefetch, copyParachordLink, fetchAiRecommendations, fetchAlbumTracksFromMusicBrainz, fetchArtistData, handleCollectionAlbumClick, loadPlaylist, loadRecommendations, loadWeeklyJamTracks, navigateToFriend, observedRowRef, openServicePlaylist, playArtistTopTracks, playListenerTopTracks, playServicePlaylist, playTrackRow, prefetchRecommendationPlaylist, prefetchTopAlbumTracks, queueServicePlaylist, toggleRecommendationSection, trackRowDrag,
   });
 
   // Stable function props for the memo'd HomePage (keys must match
@@ -35811,7 +36178,7 @@ useEffect(() => {
   const homeGettingStartedModel = useMemo(() => {
     const GS = GettingStartedModel;
     const plugins = GS.stepOnePlugins(loadedResolvers);
-    const opts = { accounts: pluginAccounts, setupNeeded: pluginSetupNeeded, playbackResolvers, playbackLimits };
+    const opts = { accounts: GS.gettingStartedAccounts(plugins.services, pluginAccounts), setupNeeded: pluginSetupNeeded, playbackResolvers, playbackLimits };
     const serviceStates = Object.fromEntries(plugins.services.map(r => [r.id, GS.serviceState(r, opts)]));
     const scrobblers = GS.scrobblerPlugins(metaServices);
     const scrobblerStates = Object.fromEntries(scrobblers.map(sv => [sv.id, !!metaServiceConfigs?.[sv.id]?.username]));
@@ -35905,12 +36272,12 @@ useEffect(() => {
   };
 
   const homePageHandlers = useStableHandlers({
-    addServicePlaylistToPlaylist, addToQueue, askShuffleupagus, connectPlugin, copyParachordLink, dismissHomeBanner, dismissHomeSetupItem,
+    addServicePlaylistToPlaylist, addToQueue, playPlaylistReference, askShuffleupagus, connectPlugin, copyParachordLink, dismissHomeBanner, dismissHomeSetupItem,
     fetchAlbumTracksByName, getAlbumArt, handleAddWatchFolder, handleCollectionAlbumClick, handleStartCollectionStation,
     loadCharts, loadConcerts, loadCriticsPicks, loadNewReleases, loadPlaylist,
-    loadHomeHistoryMixes, loadHomeRecommendations, navigateTo, openArtistOnTour, openChartsAlbum, openCriticsPicksAlbum, openHomeBannerCta, openPluginPanel, openServicePlaylist,
+    loadHomeHistoryMixes, loadHomeListenedAlbums, loadHomeRecommendations, navigateTo, openArtistOnTour, openChartsAlbum, openCriticsPicksAlbum, openHomeBannerCta, openPluginPanel, openServicePlaylist,
     openTopAlbum, openWhatsNew, playServicePlaylist, playTrackCollection, prefetchTopAlbumTracks,
-    queueServicePlaylist, showHomeContextMenu, skipGettingStarted, startGettingStarted,
+    queueServicePlaylist, requestPlaylistMosaic, showHomeContextMenu, skipGettingStarted, startGettingStarted,
   });
 
   // Stable function props for the memo'd CollectionPage: same identity on
@@ -36074,7 +36441,6 @@ useEffect(() => {
         _allResolvers: allResolvers,
         allPlaylistCovers,
         filterPlaylists,
-        handlePlay,
         handlePlaylistsScroll,
         playlists,
         playlistsHeaderCollapsed,
@@ -36089,7 +36455,7 @@ useEffect(() => {
         setPlaylistsSearchOpen,
         setPlaylistsSort,
         setPlaylistsViewMode,
-        setQueueWithContext,
+        playTrackCollection,
         setRefreshingPlaylist,
         setShowUrlImportDialog,
         sortPlaylists,
@@ -36122,7 +36488,7 @@ useEffect(() => {
 
         // HOME view - dynamic personalized landing page
         activeView === 'home' && React.createElement(HomePage, {
-          allPlaylistCovers, appVersion, bannerItems, cacheLoaded, charts, chartsError, chartsLoaded, chartsLoading, chatAvailable: homeChatAvailable, collectionData, collectionLoading, concerts: homeConcerts, contentWidth: mainContentWidth, concertsArtistImages, concertsError, concertsLoaded, concertsLoading, concertsLocation, criticsPicks, criticsPicksError, criticsPicksLoaded, criticsPicksLoading, extensionConnected, gettingStarted: homeGettingStartedModel, homeActive, homeData, homeSetupDismissed, library, mixes: homeMixes, newReleases, newReleasesError, newReleasesLoaded, newReleasesLoading, playlists, playlistsLoading, recommendationAlbums, recommendations, setAddToPlaylistPanel, setCollectionSort, setCollectionTab, setExtensionInfoOpen, setSettingsTab, setShowUrlImportDialog, showToast, sourceColors: homeSourceColors, watchFolders, whatsNewUnread,
+          allPlaylistCovers, appVersion, bannerItems, cacheLoaded, charts, chartsError, chartsLoaded, chartsLoading, chatAvailable: homeChatAvailable, collectionData, collectionLoading, concerts: homeConcerts, contentWidth: mainContentWidth, concertsArtistImages, concertsError, concertsLoaded, concertsLoading, concertsLocation, criticsPicks, criticsPicksError, criticsPicksLoaded, criticsPicksLoading, extensionConnected, gettingStarted: homeGettingStartedModel, homeActive, homeData, homeSetupDismissed, recentContexts, library, mixes: homeMixes, newReleases, newReleasesError, newReleasesLoaded, newReleasesLoading, playlists, playlistsLoading, recommendationAlbums, recommendations, setAddToPlaylistPanel, setCollectionSort, setCollectionTab, setExtensionInfoOpen, setSettingsTab, setShowUrlImportDialog, showToast, sourceColors: homeSourceColors, unsavedCovers: homeMixCovers, watchFolders, whatsNewUnread,
           ...homePageHandlers
         }),
 
@@ -36206,7 +36572,6 @@ useEffect(() => {
           criticsSort,
           filterCriticsPicks,
           handleCriticsScroll,
-          handlePlay,
           prefetchedReleases,
           recommendationReleaseDates,
           setAddToPlaylistPanel,
@@ -36215,7 +36580,7 @@ useEffect(() => {
           setCriticsSearch,
           setCriticsSearchOpen,
           setCriticsSort,
-          setQueueWithContext,
+          playTrackCollection,
           setTrackLoading,
           sortCriticsPicks,
           ...criticsPicksPageHandlers
@@ -36278,6 +36643,7 @@ useEffect(() => {
           // come from resolverLoaderRef at render, and Last.fm / ListenBrainz
           // are meta services, which load after allResolvers.
           _metaServices: metaServices,
+          aiSuggestionsAvailable,
           allResolvers,
           collectionData,
           currentTrack,
@@ -36413,6 +36779,7 @@ useEffect(() => {
           authPortInput,
           authServerStatus,
           cleanupDuplicatesState,
+          closeToTray,
           currentTrack,
           discordPresenceEnabled,
           discordPresenceState,
@@ -36450,6 +36817,7 @@ useEffect(() => {
           scrobblingEnabled,
           setAuthPortInput,
           setAuthServerStatus,
+          setCloseToTray,
           setDiscordPresenceEnabled,
           setDiscordPresenceState,
           setExtensionInfoOpen,
@@ -36473,6 +36841,7 @@ useEffect(() => {
           setSkipExternalPrompt,
           setSkipUnplayablePrompt,
           setSkipUnsavedFriendWarning,
+          setTrayActive,
           setUiZoom,
           settingsTab,
           showDiscoveryBadges,
@@ -36482,6 +36851,8 @@ useEffect(() => {
           skipUnsavedFriendWarning,
           syncProviderConfig,
           themePref,
+          trayActive,
+          traySupported,
           uiZoom,
           ...settingsPageHandlers
         }) // Close wrapper (sidebar + content)
@@ -36515,7 +36886,6 @@ useEffect(() => {
       dropZoneTarget,
       exitSpinoff,
       formatTime,
-      getEffectiveVolume,
       handleNext,
       handlePlay,
       handlePlayPause,
@@ -36888,7 +37258,8 @@ useEffect(() => {
     // SyncStatusDialog (components/sync-status-dialog.js), a memo'd dialog.
     syncStatusModal.open && React.createElement(SyncStatusDialog, {
       resolverSyncSettings,
-      setCollectionData,
+      applySyncChanges,
+      collectionSaveCount,
       setPlaylists,
       setSettingsTab,
       setSyncStatusModal,

@@ -200,7 +200,7 @@ describe('Recommendations skeletons match the sectioned page', () => {
   });
 
   test('the real section header and the skeleton header share the heading line', () => {
-    const header = view.slice(view.indexOf('const subsectionHeader = (sub, { expanded, showToggle }) =>'), view.indexOf('const renderSubsection = (sub, { cardRows = CARD_ROWS } = {}) => {'));
+    const header = view.slice(view.indexOf('const subsectionHeader = (sub, items, { expanded, showToggle }) =>'), view.indexOf('const renderSubsection = (sub, { cardRows = CARD_ROWS } = {}) => {'));
     // Both draw the app's SectionHeader with the shared gap below it.
     expect(header).toMatch(/React\.createElement\(SectionHeader, \{/);
     expect(header).toContain('style: SECTION_HEADER_GAP');
@@ -529,7 +529,9 @@ describe('a track row\'s duration sits against its source icons', () => {
       allResolvers: [{ id: 'spotify', name: 'Spotify', color: '#1db954', play() {} }],
     }));
     // The icons (right-aligned in their column), then the duration last.
-    expect(row).toMatch(/<div class="flex items-center gap-1 justify-end"[^>]*>(?:(?!<\/div>).)*<\/button><\/div><span class="text-right tabular-nums flex-shrink-0"[^>]*>3:20<\/span>/);
+    expect(row).toMatch(/<div class="relative"[^>]*>(?:(?!<\/div>).)*<\/button><\/span><\/div><span class="text-right tabular-nums flex-shrink-0"[^>]*>3:20<\/span>/);
+    // One icon (20px) ends at the column's right edge.
+    expect(row).toContain('translateX(calc(max(0px, var(--source-col, 140px) - 20px) + 0px))');
     const ph = renderToStaticMarkup(React.createElement(TrackRowSkeleton, { duration: true }));
     expect(ph.indexOf('gap-1 justify-end')).toBeLessThan(ph.lastIndexOf('width:50px'));
   });

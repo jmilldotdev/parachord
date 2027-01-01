@@ -172,6 +172,14 @@ class MusicKitWeb {
       // authorized. The caller's token is the one of record; the caller also
       // writes it into MusicKit's slot first (syncMusicKitTokenSlots in
       // src/renderer/lib/apple-music-user-token.js).
+      // A caller that passes no token (the plug-in configuring on a first
+      // play) gets the app's copy, the one of record: without it MusicKit
+      // came up with whatever it had restored, or signed out.
+      if (!userToken) {
+        try {
+          userToken = (typeof localStorage !== 'undefined' && localStorage.getItem('musickit_user_token')) || null;
+        } catch (_e) { userToken = null; }
+      }
       if (userToken && this.musicKit.musicUserToken !== userToken) {
         console.log(`[MusicKitWeb] Attempting userToken injection (token length: ${userToken.length})`);
         try {
@@ -951,7 +959,7 @@ function getMusicKitWeb() {
 }
 
 // The MusicKit bitrate for a Quality setting: MusicKit.PlaybackBitrate's
-// STANDARD (64 kbps) for Data saver, HIGH (256 kbps) for the rest.
+// STANDARD (64 kbps) for Low (`saver`), HIGH (256 kbps) for the rest.
 function musicKitBitrateForQuality(quality) {
   const rates = (typeof window !== 'undefined' && window.MusicKit && window.MusicKit.PlaybackBitrate) || {};
   const high = typeof rates.HIGH === 'number' ? rates.HIGH : 256;

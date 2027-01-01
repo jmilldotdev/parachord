@@ -27,6 +27,8 @@ const os = require('os');
 const path = require('path');
 
 const { registerStoreIpc } = require('../../main-process/ipc/store');
+const { registerBackupIpc } = require('../../main-process/ipc/backup');
+const { createBackupService } = require('../../main-process/backup-service');
 const { registerMusicKitIpc } = require('../../main-process/ipc/musickit');
 const { registerLocalFilesIpc } = require('../../main-process/ipc/local-files');
 const { registerSyncCreateIpc } = require('../../main-process/ipc/sync-create');
@@ -34,6 +36,7 @@ const { registerSyncStartIpc } = require('../../main-process/ipc/sync-start');
 const { registerSyncPlaylistsIpc } = require('../../main-process/ipc/sync-playlists');
 const { registerDiscordPresenceIpc } = require('../../main-process/ipc/discord-presence');
 const { registerAuthServerIpc } = require('../../main-process/ipc/auth-server');
+const { registerTrayIpc } = require('../../main-process/ipc/tray');
 const { registerEmbeddedPlayerIpc } = require('../../main-process/ipc/embedded-player');
 const { createSyncLinks } = require('../../main-process/sync-links');
 const { registerWebSession, registerWebSessionBridgeIpc } = require('../../main-process/ipc/web-session-bridge');
@@ -114,7 +117,10 @@ function makeFakes() {
     getPluginsCacheDir: () => pluginsDir,
     getMusicKitBridge: () => anyObjectService,
     getDeveloperToken: async () => 'DEV_TOKEN',
-    dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+    dialog: {
+      showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+      showSaveDialog: async () => ({ canceled: true }),
+    },
     getMainWindow: () => null,
     waitForLocalFilesService: async () => anyObjectService,
     safeSendToRenderer: () => {},
@@ -144,6 +150,7 @@ function makeFakes() {
     ensureValidSpotifyToken: async () => 'SPOTIFY_TOKEN',
     getGeneratedMusicKitToken: async () => 'GENERATED_TOKEN',
     writeCollectionAtomic: async () => {},
+    updateCollectionFile: async (p, update) => update(null),
     awaitGeneratedMusicKitToken: async () => 'GENERATED_TOKEN',
     readGeneratedMusicKitToken: () => 'GENERATED_TOKEN',
     relinkOrphansFor: async () => ({}),
@@ -170,6 +177,21 @@ describe('registration smoke — all IPC modules together', () => {
   const fakes = makeFakes();
 
   registerStoreIpc({ ipcMain, store: fakes.store, app: fakes.app, getPluginsCacheDir: fakes.getPluginsCacheDir });
+  const backupService = createBackupService({
+    store: fakes.store,
+    collectionPath: path.join(fakes.app.getPath('userData'), 'collection.json'),
+    pluginsDir: fakes.getPluginsCacheDir(),
+    appVersion: '0.0.0-test',
+    iterations: 1000,
+  });
+  registerBackupIpc({
+    ipcMain,
+    dialog: fakes.dialog,
+    getMainWindow: fakes.getMainWindow,
+    store: fakes.store,
+    backupService,
+    relaunchApp: () => {},
+  });
   registerMusicKitIpc({ ipcMain, getMusicKitBridge: fakes.getMusicKitBridge, getDeveloperToken: fakes.getDeveloperToken });
   registerLocalFilesIpc({
     ipcMain, dialog: fakes.dialog, getMainWindow: fakes.getMainWindow,
@@ -184,7 +206,7 @@ describe('registration smoke — all IPC modules together', () => {
     ipcMain, SyncEngine: fakes.SyncEngine, store: fakes.store, app: fakes.app,
     ensureValidSpotifyToken: fakes.ensureValidSpotifyToken,
     getGeneratedMusicKitToken: fakes.getGeneratedMusicKitToken,
-    writeCollectionAtomic: fakes.writeCollectionAtomic, getSyncLinks: fakes.syncLinks.getSyncLinks,
+    updateCollectionFile: fakes.updateCollectionFile, getSyncLinks: fakes.syncLinks.getSyncLinks,
     legacyPlaylistSyncEnabled: fakes.legacyPlaylistSyncEnabled, getChannelOverride: fakes.getChannelOverride,
   });
   registerSyncPlaylistsIpc({
@@ -226,6 +248,12 @@ describe('registration smoke — all IPC modules together', () => {
     getAuthServerState: () => ({ port: 8888, listening: true, error: null }),
   });
 
+  registerTrayIpc({
+    ipcMain, store: fakes.store,
+    platform: 'linux',
+    getTrayController: () => ({ isActive: () => true }),
+  });
+
   registerWebSession('smoke', fakes.webSessionHost);
   registerWebSessionBridgeIpc({
     ipcMain,
@@ -242,6 +270,7 @@ describe('registration smoke — all IPC modules together', () => {
     expect(handlers.size).toBeGreaterThanOrEqual(65);
     expect([...handlers.keys()].filter((c) => c.startsWith('discordrpc:')).length).toBe(7);
     expect([...handlers.keys()].filter((c) => c.startsWith('auth-server:')).length).toBe(2);
+    expect([...handlers.keys()].filter((c) => c.startsWith('tray:')).length).toBe(2);
     expect([...handlers.keys()].filter((c) => c.startsWith('sync:')).length).toBeGreaterThanOrEqual(20);
     expect([...handlers.keys()].filter((c) => c.startsWith('webSession:')).length).toBe(7); // the tick/settled events are sends, not handles
   });

@@ -1,6 +1,6 @@
 {
   "name": "parachord-desktop",
-  "version": "0.9.15",
+  "version": "0.9.16",
   "description": "Parachord Desktop - Multi-source music player with cross-platform resolver support",
   "main": "main.js",
   "desktopName": "parachord-desktop.desktop",
@@ -80,8 +80,7 @@
     "electron-store": "^12.0.0",
     "electron-updater": "^6.1.7",
     "express": "^5.3.0",
-    "music-metadata": "^12.2.2",
-    "node-id3": "^0.2.6",
+    "music-metadata": "^13.1.0",
     "ws": "^8.14.2"
   },
   "build": {
@@ -143,7 +142,8 @@
         "from": "resources/keys/",
         "to": "keys/",
         "filter": [
-          "*.p8"
+          "*.p8",
+          "lastfm.json"
         ]
       }
     ],

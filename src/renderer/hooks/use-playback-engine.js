@@ -37,11 +37,13 @@
 // declaration position in the first place).
 
 const { pickTrackMatch } = require('../../../sync-providers/track-match');
-const { pickResolveAnswer } = require('../../../sync-providers/resolve-answer');
+const { resolveAndPick, confirmPick } = require('../../../sync-providers/resolve-answer');
 const { sourceBlockId } = require('../lib/bad-match-report');
 const { isPlayableSource } = require('../lib/playable-source');
+const { knownSources } = require('../lib/known-sources');
 const { sourceSwitchMarker, switchFailedMessage, replayTrackForSwitch, heldTrackForSwitch } = require('../lib/source-switch');
-const { fallbackAfter, trackToHoldAfterFailure, OFFLINE_PLAY_MESSAGE, isDeviceOffline, unsupportedAudioMessage, dropSubsonicSecrets, playbackDurationSeconds, compareCandidateSources, playableSourceIds, previousAction, RADIO_SEED_PROBE_COUNT, noPlayableSimilarTracksMessage, hasPlayableSource, advanceAction, leaveSessionTrigger, repeatLap, pushPlayHistory, historyForReplacedTrack, isSameTrack, pendingStartAt, trackPositionKey } = require('../lib/playback-helpers');
+const { fallbackAfter, trackToHoldAfterFailure, staleSourceAttemptKey, recoveredStreamSource, staleStreamSourceMessage, OFFLINE_PLAY_MESSAGE, isDeviceOffline, unsupportedAudioMessage, dropSubsonicSecrets, playbackDurationSeconds, compareCandidateSources, playableSourceIds, previousAction, RADIO_SEED_PROBE_COUNT, noPlayableSimilarTracksMessage, hasPlayableSource, advanceAction, leaveSessionTrigger, repeatLap, pushPlayHistory, historyForReplacedTrack, isSameTrack, pendingStartAt, trackPositionKey } = require('../lib/playback-helpers');
+const { PRE_PLAY_STALL_TIMEOUT_MS, PLAY_START_FAILED_MESSAGE, unreachableStreamServerMessage, terminalSourceFailure, failedPlaySkips, liveReResolveIds, startsWithin } = require('../lib/play-failure');
 const { reconcileEnginePlayState, musicKitStatePlaying, musicKitWebHoldsTrack, playStartPending, restartPositionForResume, PLAY_START_PATIENCE_MS, nativeAppleMusicPlaying, spotifyPlayingTrack, EXTERNAL_RESUME_POLL_MS } = require('../lib/play-state');
 // The shared Widevine player (Shaka on audioRef's element; manifest + license
 // via the main-process bridge). Registered on window for resolvers/cleanup;
@@ -65,6 +67,10 @@ if (typeof window !== 'undefined') window.__parachordEmbedPlayer = embedPlayer;
 // (html5Stream resolvers) and the Bandcamp embed adapter — never by
 // resolver code. See the streamQuality contract in root stream-quality.js.
 const { createStreamBitrateMeter } = require('../lib/stream-bitrate-meter');
+// Is a self-hosted server's stream URL still a stream? (lib/stream-url-probe.js)
+// Asked before the element plays, so a dead saved source (a re-indexed
+// library's song id) never reaches the player at all.
+const { streamUrlVerdict } = require('../lib/stream-url-probe');
 
 // The 30s stream-error toast throttle — module scope so re-renders don't
 // reset it (the hook body runs on every render; a hook-local let resets at
@@ -227,6 +233,9 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
     forgetMissingLocalFile,
     showExternalTrackPromptUIRef,
   } = ctx.enrichment;
+
+  const trackSourcesRef = React.useRef(trackSources);
+  trackSourcesRef.current = trackSources;
 
   // Late-function bridges: the hooks the moved bodies call directly are
   // declared FAR below this hook's call site in app.js, so a direct binding
@@ -461,6 +470,193 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
     setStartTime(audioContext.currentTime);
   };
 
+  // One stale-source recovery per track and plug-in at a time, for the
+  // session: the key is `track.id|plug-in` (staleSourceAttemptKey), deleted
+  // again once a source actually plays, so a recoverable death later (another
+  // rescan) is not blocked by this one. See recoverStaleStreamSource in
+  // ensureSharedAudioElement below (a re-indexed server's song ids). A hook
+  // ref rather than a module-level Set: it belongs to this app instance.
+  const staleSourceRecoveryRef = React.useRef(new Set());
+  // True while one of those re-asks is in flight, so the play that failed keeps
+  // its loading state: the recovery either replays (no visible failure) or
+  // stops on the track itself.
+  const staleStreamReAskRef = React.useRef(false);
+  // False from the moment a stream is handed to the shared element until it
+  // first plays: a network error before that is a server that can't be
+  // reached, and the track's next source plays (#1810); after it, the stream
+  // dropped mid-song.
+  const streamStartedRef = React.useRef(true);
+
+  // The sources a failed play may fall back to, for any track. handlePlay's
+  // fallbacks read them for the track it is playing, and the shared element
+  // for the track it was loaded with (#1775), so both pick the same next
+  // source.
+  //
+  // What this attempt already ruled out: the ids a fallback stripped
+  // (_fallbackExcluded) and the per-service fallback flags.
+  const fallbackExcludedIdsOf = (track) => new Set([
+    ...(Array.isArray(track?._fallbackExcluded) ? track._fallbackExcluded : []),
+    ...(track?._appleMusicFallback ? ['applemusic'] : []),
+    ...(track?._spotifyFallback ? ['spotify'] : []),
+  ]);
+
+  // The track's own sources over its live track-sources entry, less those.
+  const fallbackCandidateSourcesOf = (track) => {
+    const live = (track?.id && trackSourcesRef.current?.[track.id]) || {};
+    const own = (track?.sources && typeof track.sources === 'object' && !Array.isArray(track.sources))
+      ? track.sources
+      : {};
+    const merged = { ...live, ...own };
+    for (const id of fallbackExcludedIdsOf(track)) delete merged[id];
+    return merged;
+  };
+
+  // The track's other playable sources, best first, leaving out the one
+  // that refused it (matching sortedSources' active, confidence, and
+  // blocklist filters so we never announce a fallback that handlePlay drops).
+  const otherPlayableSourcesOf = (track, refusedId) => {
+    const candidateSources = fallbackCandidateSourcesOf(track);
+    const currentBlocklist = (resolverBlocklistRef && resolverBlocklistRef.current) || [];
+    const trackArtistNorm = (track?.artist || '').toLowerCase().trim();
+    const trackTitleNorm = (track?.title || '').toLowerCase().trim();
+    const ids = Object.keys(candidateSources).filter(id => {
+      if (id === refusedId) return false;
+      const src = candidateSources[id];
+      if (!isPlayableSource(src) || !activeResolversRef.current.includes(id)) return false;
+      if (typeof confidenceForSourceRef?.current === 'function') {
+        const confidence = confidenceForSource(
+          { artist: track?.artist, title: track?.title },
+          src
+        );
+        if (confidence < MIN_CONFIDENCE_THRESHOLD) return false;
+      }
+      const srcId = sourceBlockId(src);
+      if (currentBlocklist.some(entry =>
+        entry.resolverId === id &&
+        entry.artist === trackArtistNorm &&
+        entry.title === trackTitleNorm &&
+        entry.sourceId === srcId
+      )) return false;
+      return true;
+    });
+    const order = resolverOrderRef.current;
+    const rank = (id) => {
+      const idx = order.indexOf(id);
+      return idx === -1 ? Infinity : idx;
+    };
+    return ids.sort((x, y) => rank(x) - rank(y));
+  };
+
+  // Ask a plug-in for this track again and hand back the source it names now,
+  // or null when it names nothing new (or cannot be asked). The one question
+  // behind both places a dead saved source surfaces: the check before the
+  // element plays (lib/stream-url-probe.js) and the element's error handler,
+  // after. `resolveTrack`'s forceResolvers is what makes it possible — the
+  // saved entry holding that plug-in's source otherwise answers for it — and
+  // it hands back the merged sources synchronously. The queue's own copy of the
+  // track is updated here, because a later play of that row reads it.
+  const reResolveStreamSource = async (owner, track) => {
+    if (!track || !owner) return null;
+    let answer = null;
+    try {
+      const others = { ...(track.sources || {}) };
+      delete others[owner];
+      answer = await resolveTrack(
+        { ...track, sources: others },
+        track.artist || track.artistName || '',
+        { forceRefresh: true, forceResolvers: [owner] },
+      );
+    } catch (e) {
+      console.warn(`📡 ${owner}: couldn't ask for this track again:`, e?.message || e);
+    }
+    const fresh = recoveredStreamSource((track.sources || {})[owner] || null, answer && answer[owner]);
+    // The same rule as any other resolved source that is saved: a stream URL,
+    // a cover URL or a token baked into the record never goes to disk.
+    if (fresh) dropSubsonicSecrets(fresh);
+    if (fresh && track.id) {
+      setCurrentQueue(prev => prev.map(t => t.id === track.id
+        ? { ...t, sources: { ...(t.sources || {}), [owner]: fresh } }
+        : t));
+    }
+    return fresh;
+  };
+
+  // When every saved source of a track has failed before playing (#1810,
+  // as on mobile, parachord-mobile#1033): look the track up once more,
+  // asking every plug-in that can play here except those that already failed
+  // in this play, and hand back the track with what they found, ready to
+  // play. Once per play: the track it hands back carries `_liveResolved`
+  // (with whether some plug-in couldn't answer), which the rest of the chain
+  // keeps, so a source it found that fails too ends the chain rather than
+  // asking again. With nothing to play, `failure` says how the play ends
+  // (lib/play-failure.js): START_FAILED offline or when a plug-in couldn't
+  // answer (stop on the track), SOURCE_FAILED when they all answered.
+  // `resolveTrack` keeps the failed plug-ins' saved sources (they're passed
+  // in, not asked), so a server that is only down for now isn't forgotten.
+  const liveReResolve = async (track, failedId) => {
+    const already = track && track._liveResolved;
+    if (deviceOffline() || !track || already || !track.title) {
+      return {
+        track: null,
+        failure: terminalSourceFailure({ online: !deviceOffline(), resolversCouldNotAnswer: !!(already && already.couldNotAnswer) }),
+      };
+    }
+    const excluded = [...new Set([...fallbackExcludedIdsOf(track), failedId].filter(Boolean))];
+    const ask = liveReResolveIds({
+      playbackIds: activeResolversRef.current,
+      excluded,
+      canResolve: (id) => !!findLoadedResolver(id)?.capabilities?.resolve,
+    });
+    if (ask.length === 0) {
+      console.log(`🔎 "${track.title}": every source failed and no other plug-in can look it up`);
+      return { track: null, failure: terminalSourceFailure({ online: true }) };
+    }
+    console.log(`🔎 "${track.title}": every saved source failed; asking ${ask.join(', ')} once more`);
+    const kept = Object.fromEntries(Object.entries(track.sources || {}).filter(([id]) => excluded.includes(id)));
+    const report = {};
+    let answer = null;
+    try {
+      answer = await resolveTrack(
+        { ...track, sources: kept },
+        track.artist || track.artistName || '',
+        { forceRefresh: true, forceResolvers: ask, report },
+      );
+    } catch (e) {
+      console.warn(`🔎 "${track.title}": the lookup failed:`, e?.message || e);
+      report.unanswered = ask;
+    }
+    const couldNotAnswer = Array.isArray(report.unanswered) && report.unanswered.length > 0;
+    const fresh = Object.fromEntries(Object.entries(answer || {})
+      .filter(([id, src]) => !excluded.includes(id) && isPlayableSource(src)));
+    const candidate = {
+      ...trackToHoldAfterFailure(track),
+      sources: fresh,
+      _fallbackExcluded: excluded,
+      _liveResolved: { couldNotAnswer },
+    };
+    const next = otherPlayableSourcesOf(candidate, null);
+    if (next.length > 0) {
+      console.log(`🔎 "${track.title}": playing the source ${next[0]} found now`);
+      return { track: candidate, failure: null };
+    }
+    return { track: null, failure: terminalSourceFailure({ online: !deviceOffline(), resolversCouldNotAnswer: couldNotAnswer }) };
+  };
+
+  // A stream still loading when its time runs out (#1810): stop the load
+  // without the element reporting an error (an emptied src would, as
+  // SRC_NOT_SUPPORTED, and read as a dead source).
+  const abortStalledElement = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    try {
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    } catch (e) {
+      console.warn('📡 Couldn’t stop the stalled stream:', e?.message || e);
+    }
+  };
+
   const ensureSharedAudioElement = (track) => {
     if (track) html5AudioTrackRef.current = track;
     if (audioRef.current) return audioRef.current;
@@ -488,9 +684,11 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
 
     // Same shape as handlePlay's autoSkipIfAdvancing, but the track is the
     // one this element is playing (html5AudioTrackRef), not the closure of
-    // whichever play created the element.
-    const skipIfAdvancing = (reason) => {
-      if (!(isAdvancingTrackRef.current || spinoffModeRef.current)) return false;
+    // whichever play created the element. `advancing` is passed when the
+    // caller decided it before an await: handleNext clears the ref 500ms after
+    // it started this play, so reading it late turns a skip into a dialog.
+    const skipIfAdvancing = (reason, advancing) => {
+      if (!(advancing ?? (isAdvancingTrackRef.current || spinoffModeRef.current))) return false;
       const playing = html5AudioTrackRef.current;
       console.log(`⏭️ Auto-skip "${playing?.title || 'track'}" — ${reason}`);
       setTrackLoading(false);
@@ -508,6 +706,119 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
     const holdElementTrack = (failed) => {
       const shown = currentTrackRef.current;
       holdTrackForPlay(shown && failed && shown.id === failed.id ? shown : (failed || shown));
+    };
+
+    // A stream source that is gone for good (the plug-in names nothing new,
+    // #1775) is a refused source: the track plays from its next source by the
+    // user's order, with no notice, because they never picked the dead one.
+    // The same pick as handlePlay's fallbacks (otherPlayableSourcesOf), and
+    // the plug-in stays excluded for the rest of this play. A Play from pick
+    // still goes back to where it was: the _sourceSwitch marker rides along.
+    // False when the track has no other source, so the caller skips or says
+    // why.
+    const playNextSourceAfterDeadStream = (owner, track) => {
+      if (!owner || !track) return false;
+      const next = otherPlayableSourcesOf(track, owner);
+      if (next.length === 0) return false;
+      console.log(`🔄 ${owner}: the saved source is gone; playing "${track.title}" from ${next[0]}`);
+      const sources = fallbackCandidateSourcesOf(track);
+      delete sources[owner];
+      handlePlayRef.current?.({
+        ...trackToHoldAfterFailure(track),
+        sources,
+        _fallbackExcluded: [...fallbackExcludedIdsOf(track), owner],
+        ...(track._liveResolved ? { _liveResolved: track._liveResolved } : {}),
+      }, { historyHandled: true });
+      return true;
+    };
+
+    // No saved source is left for the track the element was playing (#1810):
+    // the one live re-resolve (liveReResolve), then how the play ends. A
+    // queue that is moving on skips a track whose sources failed while the
+    // plug-ins answered; anything else stops on it with `message` (a toast,
+    // as on mobile, where the "Track re-resolved" dialog used to be) and Play
+    // tries it again. The playbar keeps loading meanwhile. `advancing` is
+    // decided by the caller before any await (see skipIfAdvancing).
+    const endElementFallbackChain = (owner, track, reason, message, advancing) => {
+      const generation = playbackGenerationRef.current;
+      const wasAdvancing = advancing ?? (isAdvancingTrackRef.current || spinoffModeRef.current);
+      staleStreamReAskRef.current = true;
+      (async () => {
+        const outcome = await liveReResolve(track, owner);
+        staleStreamReAskRef.current = false;
+        if (playbackGenerationRef.current !== generation) return;
+        if (outcome.track) {
+          handlePlayRef.current?.(outcome.track, { historyHandled: true });
+          return;
+        }
+        if (failedPlaySkips(outcome.failure, wasAdvancing) && skipIfAdvancing(reason, wasAdvancing)) return;
+        setTrackLoading(false);
+        holdElementTrack(track);
+        showToast(deviceOffline() ? PLAY_START_FAILED_MESSAGE : message, 'error', null, { duration: 8000 });
+      })();
+      return true;
+    };
+
+    // A source the plug-in no longer has (2026-12-16). A self-hosted server
+    // that re-indexes its library — Navidrome after a rescan — hands every
+    // song a new id, so the id saved on a queue entry, a playlist row, a
+    // Collection row or in the track-sources cache names nothing. `stream.view`
+    // answers 200 with an XML error document ('data not found'), which the
+    // element reports as SRC_NOT_SUPPORTED: it read as "this format can't be
+    // decoded", no path re-resolved, and the dead source stayed saved for as
+    // long as nothing rewrote it.
+    //
+    // So ask the plug-in once more and play the source it names now.
+    // `forceResolvers` makes resolveTrack ask it even though the saved entry
+    // has its source (which otherwise reads as "already answered"), and it
+    // hands back the merged sources synchronously, so the retry needs no state
+    // to settle. One attempt per track and plug-in for the session
+    // (staleSourceAttemptKey): a retry that fails stops at the dialog rather
+    // than round-tripping again, and a plug-in answering a fresh id every call
+    // still gets one attempt. False when there is nothing to ask about, or this
+    // track's attempt is spent.
+    const recoverStaleStreamSource = (owner, track, label, errorMessage) => {
+      const attemptKey = staleSourceAttemptKey(track, owner);
+      if (!attemptKey) return false;
+      if (staleSourceRecoveryRef.current.has(attemptKey)) return false;
+      staleSourceRecoveryRef.current.add(attemptKey);
+      const generation = playbackGenerationRef.current;
+      // Decided now, not after the ask: handleNext clears the ref 500ms after
+      // it starts the play, and a queue advance that was skipping this track
+      // would otherwise stop on it with a dialog.
+      const advancing = isAdvancingTrackRef.current || spinoffModeRef.current;
+      staleStreamReAskRef.current = true;
+      (async () => {
+        const fresh = await reResolveStreamSource(owner, track);
+        // A newer play owns the element now: its own attempt decides (and it
+        // owns the loading state from here).
+        if (playbackGenerationRef.current !== generation) {
+          staleStreamReAskRef.current = false;
+          return;
+        }
+        if (fresh) {
+          staleStreamReAskRef.current = false;
+          console.log(`📡 ${label}: the saved source is gone; playing the one it names now`);
+          // The attempt's own markers (its engine tag, its status) come off,
+          // as a held track's do; the fresh source is the one to play, and the
+          // sources already ruled out in this play stay ruled out.
+          const retry = {
+            ...trackToHoldAfterFailure(track),
+            sources: { ...(track.sources || {}), [owner]: fresh },
+            preferredResolver: owner
+          };
+          if (Array.isArray(track._fallbackExcluded)) retry._fallbackExcluded = track._fallbackExcluded;
+          if (track._liveResolved) retry._liveResolved = track._liveResolved;
+          // The play this replaces already sent the outgoing track to history.
+          handlePlayRef.current?.(retry, { historyHandled: true });
+          return;
+        }
+        staleStreamReAskRef.current = false;
+        console.error(`📡 ${label}: still no playable source for "${track.title}" after asking again`);
+        if (playNextSourceAfterDeadStream(owner, track)) return;
+        endElementFallbackChain(owner, track, `${label} playback: the saved source is gone`, errorMessage, advancing);
+      })();
+      return true;
     };
 
     console.log('🎵 Creating shared HTML5 audio element');
@@ -618,7 +929,19 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
       setIsPlaying(next);
     };
     audio.addEventListener('playing', () => syncElementPlayState(true));
+    audio.addEventListener('playing', () => { streamStartedRef.current = true; });
     audio.addEventListener('pause', () => syncElementPlayState(false));
+    // A stale-source recovery that actually played clears this track's attempt,
+    // so a source that dies later (another rescan) can be recovered again; the
+    // attempt only holds while it has not produced a playing stream.
+    audio.addEventListener('playing', () => {
+      const played = html5AudioTrackRef.current;
+      if (!played?.id || staleSourceRecoveryRef.current.size === 0) return;
+      const prefix = `${played.id}|`;
+      for (const key of [...staleSourceRecoveryRef.current]) {
+        if (key.startsWith(prefix)) staleSourceRecoveryRef.current.delete(key);
+      }
+    });
     audio.addEventListener('playing', () => {
       // Reset the network-retry budget only after local-file playback has
       // held. Clearing it on this event itself loops: a seek retry sets
@@ -731,7 +1054,10 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
         } else if (mediaError?.code === MediaError.MEDIA_ERR_DECODE) {
           errorMessage = `Error decoding the audio stream from your ${label} server.`;
         } else if (mediaError?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
-          errorMessage = `The ${label} server returned an audio format this app cannot decode.`;
+          // Says what a self-hosted server actually answered with (an error
+          // document, not audio) rather than blaming the format: the song id
+          // it was asked for may be gone (see recoverStaleStreamSource).
+          errorMessage = staleStreamSourceMessage(label);
         }
         // Offline (#1297): stop on the track for Play, advancing or not; the
         // next stream would fail the same way.
@@ -739,6 +1065,28 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
           setTrackLoading(false);
           holdElementTrack(html5AudioTrackRef.current);
           announceOfflineStop(html5AudioTrackRef.current);
+          return;
+        }
+        // Nothing decodable came back: before stopping on it, ask the plug-in
+        // once more and play the source it names now (a re-indexed library's
+        // ids). It owns its own skip/dialog when that finds nothing new.
+        if (mediaError?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+            && recoverStaleStreamSource(owner, html5AudioTrackRef.current, label, errorMessage)) return;
+        // Already asked (or nothing to ask about): the source is gone all
+        // the same, so the track's next source plays (#1775).
+        if (mediaError?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+            && playNextSourceAfterDeadStream(owner, html5AudioTrackRef.current)) return;
+        // Every saved source is gone: look the track up once more (#1810).
+        if (mediaError?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+          endElementFallbackChain(owner, html5AudioTrackRef.current, `${label} playback: the saved source is gone`, errorMessage);
+          return;
+        }
+        // The server couldn't be reached before a note played (#1810, a
+        // network failure on mobile): no re-ask, since the source isn't dead;
+        // the track's next source plays, then the one live re-resolve.
+        if (mediaError?.code === MediaError.MEDIA_ERR_NETWORK && streamStartedRef.current === false) {
+          if (playNextSourceAfterDeadStream(owner, html5AudioTrackRef.current)) return;
+          endElementFallbackChain(owner, html5AudioTrackRef.current, `${label} playback: the server can't be reached`, unreachableStreamServerMessage(label));
           return;
         }
         if (skipIfAdvancing(`${label} playback: ${errorMessage}`)) return;
@@ -892,7 +1240,10 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
     // failure was handled silently (caller should `return` immediately),
     // false when the caller should fall through to its dialog. A failure
     // that doesn't skip stops on this track, so it is held for Play first.
-    const autoSkipIfAdvancing = (reason, { needsNetwork = true } = {}) => {
+    // advancing: decided by the caller before an await, as the element's
+    // skipIfAdvancing takes it (handleNext clears its ref 500ms into a play).
+    const autoSkipIfAdvancing = (reason, { needsNetwork = true, advancing } = {}) => {
+      const isAdvancing = advancing ?? (isAdvancingTrackRef.current || spinoffModeRef.current);
       if (recoverFailedSwitch(reason)) return true;
       if (stopIfOffline({ needsNetwork })) return true;
       // A friend's track that can't play here (#1319, mobile's
@@ -915,9 +1266,9 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
         console.log(`🎧 Listen-along: "${trackOrSource?.title}" can't play here; waiting for the friend's next track`);
         listenAlongWaitingRef.current = 'unplayable';
         holdFailedTrack();
-        return isAdvancingTrackRef.current || spinoffModeRef.current;
+        return isAdvancing;
       }
-      if (!(isAdvancingTrackRef.current || spinoffModeRef.current)) {
+      if (!isAdvancing) {
         holdFailedTrack();
         return false;
       }
@@ -973,16 +1324,9 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
       return false;
     };
 
-    // The track's other playable sources, best first, leaving out the one
-    // that refused it.
-    const otherPlayableSources = (refusedId) => {
-      const ids = trackOrSource.sources
-        ? Object.keys(trackOrSource.sources).filter(id => id !== refusedId
-          && isPlayableSource(trackOrSource.sources[id]) && activeResolversRef.current.includes(id))
-        : [];
-      const order = resolverOrderRef.current;
-      return ids.sort((x, y) => order.indexOf(x) - order.indexOf(y));
-    };
+    const excludedFallbackIds = () => fallbackExcludedIdsOf(trackOrSource);
+    const currentTrackSourcesForFallback = () => fallbackCandidateSourcesOf(trackOrSource);
+    const otherPlayableSources = (refusedId) => otherPlayableSourcesOf(trackOrSource, refusedId);
 
     // A source refused the play: play the track from its next source, the
     // way a refused SoundCloud track falls back. explain(fallbackName) is the
@@ -1000,9 +1344,59 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
       }
       handlePlay({
         ...trackOrSource,
-        sources: Object.fromEntries(Object.entries(trackOrSource.sources).filter(([id]) => id !== refusedId))
-      });
+        sources: Object.fromEntries(Object.entries(trackOrSource.sources).filter(([id]) => id !== refusedId)),
+        _fallbackExcluded: [...excludedFallbackIds(), refusedId]
+      }, { historyHandled: true });
       return true;
+    };
+
+    // Playback failed on this resolver after starting (e.g. a Widevine DRM /
+    // plain-stream failure when another resolved active service exists): fall
+    // back to the next best playable source instead of halting on an error.
+    // quiet: no "Playing via" toast, for a source the user never picked and
+    // that is simply gone (#1775): playback takes the best source left by
+    // their order, as it would have if the dead one had never been saved.
+    const playFallbackSource = (failedId, label, reason, { quiet = false } = {}) => {
+      if (stopIfOffline()) return true;
+      if (recoverFailedSwitch(reason)) return true;
+      const fallbackSources = otherPlayableSources(failedId);
+      if (fallbackSources.length === 0) return false;
+      const fallbackName = window.resolverLabelById ? window.resolverLabelById(fallbackSources[0]) : fallbackSources[0];
+      const failedName = (window.resolverLabelById && window.resolverLabelById(failedId)) || label;
+      console.log(`🔄 ${failedName} playback failed (${reason}), falling back to ${fallbackSources[0]}`);
+      if (!quiet) showToast(`${failedName} couldn’t play this track. Playing via ${fallbackName}.`, 'info');
+      const candidateSources = currentTrackSourcesForFallback();
+      handlePlay({
+        ...trackOrSource,
+        sources: Object.fromEntries(Object.entries(candidateSources).filter(([id]) => id !== failedId)),
+        _fallbackExcluded: [...excludedFallbackIds(), failedId]
+      }, { historyHandled: true });
+      return true;
+    };
+
+    // The track has no saved source left that could play (#1810, as on
+    // mobile): look it up once more without the plug-ins that failed
+    // (liveReResolve) and play what that finds. With nothing, a queue moving
+    // on skips a track whose sources failed while the plug-ins answered; any
+    // other failure stops on it with `message` in a toast (it replaced the
+    // "Track re-resolved" dialog), and Play tries it again. Offline, or a
+    // Play from pick that failed, ends as before.
+    const endFallbackChain = async (failedId, reason, message) => {
+      if (recoverFailedSwitch(reason)) return;
+      if (stopIfOffline()) return;
+      const advancing = isAdvancingTrackRef.current || spinoffModeRef.current;
+      const outcome = await liveReResolve(trackOrSource, failedId);
+      if (playbackGenerationRef.current !== thisGeneration) return;
+      if (outcome.track) {
+        handlePlay(outcome.track, { historyHandled: true });
+        return;
+      }
+      // The skip helper still decides (a Play from pick, offline, a friend's
+      // track in listen-along); told "not advancing" for a failure that
+      // shouldn't skip, it holds the track and leaves the rest to us.
+      if (autoSkipIfAdvancing(reason, { advancing: failedPlaySkips(outcome.failure, advancing) && advancing })) return;
+      setTrackLoading(false);
+      showToast(message, 'error', null, { duration: 8000 });
     };
 
     // A plug-in that needs a sign-in refused the play as signed out (#1624)
@@ -1179,19 +1573,37 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
       // This ensures we have all available sources including those resolved in background
       // Guard: only merge when track has a defined id, otherwise trackSources["undefined"]
       // could contain stale sources from unrelated tracks (e.g. listen-along queue tracks)
-      const resolvedSources = trackOrSource.id ? (trackSources[trackOrSource.id] || {}) : {};
+      const resolvedSources = trackOrSource.id
+        ? ((trackSourcesRef.current && trackSourcesRef.current[trackOrSource.id]) || trackSources[trackOrSource.id] || {})
+        : {};
       if (Object.keys(resolvedSources).length > 0) {
         // Don't merge back sources that were explicitly removed by fallback logic
         // (otherwise the fallback's filtered sources get overwritten and we loop)
         const filteredResolved = { ...resolvedSources };
         if (trackOrSource._appleMusicFallback) delete filteredResolved.applemusic;
         if (trackOrSource._spotifyFallback) delete filteredResolved.spotify;
+        if (Array.isArray(trackOrSource._fallbackExcluded)) {
+          for (const excludedId of trackOrSource._fallbackExcluded) delete filteredResolved[excludedId];
+        }
         trackOrSource = { ...trackOrSource, sources: { ...trackOrSource.sources, ...filteredResolved } };
         sourceToPlay = trackOrSource;
       }
 
       // We have a track with multiple sources - select the best one
       let availableResolvers = playableSourceIds(trackOrSource.sources);
+
+      // The icon of a match the track came with, clicked before its lookup is
+      // done: play that match. Only the service that was picked, and not
+      // after one has failed; a plain play still asks every service below, so
+      // the user's source order decides (#1808).
+      const pickedKnown = availableResolvers.length === 0 && trackOrSource.preferredResolver
+        && excludedFallbackIds().size === 0
+        && knownSources(trackOrSource)[trackOrSource.preferredResolver];
+      if (pickedKnown) {
+        trackOrSource = { ...trackOrSource, sources: { [trackOrSource.preferredResolver]: pickedKnown } };
+        sourceToPlay = trackOrSource;
+        availableResolvers = playableSourceIds(trackOrSource.sources);
+      }
 
       if (availableResolvers.length === 0) {
         // No sources available - show track immediately, then resolve
@@ -1252,9 +1664,10 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
             // results, never what plays.
             if (resolver.search && typeof resolver.search === 'function' && !resolver.capabilities?.resolvePicks) {
               const query = `${trackOrSource.artist} ${trackOrSource.title}`;
+              const startedAt = Date.now();
               const results = await resolver.search(query, config);
               if (results && results.length > 0) {
-                bestMatch = findBestMatch(results, trackOrSource.artist, trackOrSource.title, trackOrSource.mbid || trackOrSource.recordingMbid, (window.pickTrackIsrc && window.pickTrackIsrc(trackOrSource)) || trackOrSource.isrc, trackOrSource.album);
+                bestMatch = await confirmPick(resolver, findBestMatch(results, trackOrSource.artist, trackOrSource.title, trackOrSource.mbid || trackOrSource.recordingMbid, (window.pickTrackIsrc && window.pickTrackIsrc(trackOrSource)) || trackOrSource.isrc, trackOrSource.album), config, { startedAt });
                 if (!bestMatch) {
                   console.warn(`  ⚠️ ${resolver.id} returned ${results.length} results but none matched "${trackOrSource.title}" by "${trackOrSource.artist}"`);
                 }
@@ -1263,17 +1676,13 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
               // Fallback to resolve() for resolvers without search, or one that
               // picks itself. Its answer may be one track or a list
               // (parachord#1258 step 2), so the shared helper decides.
-              const answer = await resolver.resolve(trackOrSource.artist, trackOrSource.title, trackOrSource.album, config);
               // One line per field on purpose: the rebuild tests count the
               // `album: trackOrSource.album,` pairs in this file.
-              bestMatch = pickResolveAnswer(answer, {
+              bestMatch = await resolveAndPick(resolver, {
                 album: trackOrSource.album, artist: trackOrSource.artist, title: trackOrSource.title,
                 mbid: trackOrSource.mbid || trackOrSource.recordingMbid,
                 isrc: (window.pickTrackIsrc && window.pickTrackIsrc(trackOrSource)) || trackOrSource.isrc,
-              });
-              if (!bestMatch && answer && !Array.isArray(answer)) {
-                console.warn(`  ⚠️ Rejecting ${resolver.id} result - "${answer.title}" by "${answer.artist}" doesn't match "${trackOrSource.title}" by "${trackOrSource.artist}"`);
-              }
+              }, config);
             }
 
             if (bestMatch) {
@@ -1317,6 +1726,16 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
           }
         }
 
+        // The matches the track came with stay when a service's search misses
+        // them, as in resolveTrack: its icon was on the row, and the source
+        // order still decides. Never one that has just failed (#1808).
+        const failedIds = excludedFallbackIds();
+        for (const [resolverId, source] of Object.entries(knownSources(trackOrSource))) {
+          if (!freshSources[resolverId] && currentActiveResolvers.includes(resolverId) && !failedIds.has(resolverId)) {
+            freshSources[resolverId] = source;
+          }
+        }
+
         if (Object.keys(freshSources).length > 0) {
           trackOrSource.sources = freshSources;
           // Update trackSources state so resolver dropdown shows all options
@@ -1353,17 +1772,17 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
                 // through resolve, never re-picked by the shared matcher.
                 if (resolver.search && typeof resolver.search === 'function' && !resolver.capabilities?.resolvePicks) {
                   const query = `${canonicalArtist} ${canonicalTitle}`;
+                  const startedAt = Date.now();
                   const results = await resolver.search(query, config);
                   if (results && results.length > 0) {
-                    bestMatch = findBestMatch(results, canonicalArtist, canonicalTitle, mbidResult.recording_mbid || trackOrSource.mbid, (window.pickTrackIsrc && window.pickTrackIsrc(trackOrSource)) || trackOrSource.isrc, mbidResult.release_name || trackOrSource.album);
+                    bestMatch = await confirmPick(resolver, findBestMatch(results, canonicalArtist, canonicalTitle, mbidResult.recording_mbid || trackOrSource.mbid, (window.pickTrackIsrc && window.pickTrackIsrc(trackOrSource)) || trackOrSource.isrc, mbidResult.release_name || trackOrSource.album), config, { startedAt });
                   }
                 } else if (resolver.resolve) {
-                  const answer = await resolver.resolve(canonicalArtist, canonicalTitle, mbidResult.release_name, config);
-                  bestMatch = pickResolveAnswer(answer, {
+                  bestMatch = await resolveAndPick(resolver, {
                     artist: canonicalArtist, title: canonicalTitle, album: mbidResult.release_name || trackOrSource.album,
                     mbid: mbidResult.recording_mbid || trackOrSource.mbid || trackOrSource.recordingMbid,
                     isrc: (window.pickTrackIsrc && window.pickTrackIsrc(trackOrSource)) || trackOrSource.isrc,
-                  });
+                  }, config, { askAlbum: mbidResult.release_name });
                 }
                 if (bestMatch) {
                   freshSources[resolver.id] = {
@@ -2187,6 +2606,7 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
               // The quiet retry (a hiccup) was refused again: the next source.
               if (retryError && retryError.reason === 'not-signed-in' && hasOtherSource
                 && playPastSignedOut(resolverId)) return;
+              if (playFallbackSource(resolverId, streamLabel, retryError && retryError.message)) return;
               console.error(`❌ ${streamLabel} retry after sign-in failed:`, retryError);
               if (autoSkipIfAdvancing(`${streamLabel} playback: ${retryError.message}`)) return;
               setTrackLoading(false);
@@ -2219,14 +2639,9 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
             drmFallback = true;
             break widevinePath;
           }
+          if (playFallbackSource(resolverId, streamLabel, error && error.message)) return;
           console.error(`❌ ${streamLabel} playback error:`, error);
-          if (autoSkipIfAdvancing(`${streamLabel} playback: ${error.message}`)) return;
-          setTrackLoading(false);
-          showConfirmDialog({
-            type: 'error',
-            title: 'Couldn’t play the track',
-            message: `This ${streamLabel} track didn’t start. Try another source, or try again.`
-          });
+          await endFallbackChain(resolverId, `${streamLabel} playback: ${error && error.message}`, PLAY_START_FAILED_MESSAGE);
           return;
         }
       }
@@ -2255,7 +2670,7 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
         albumArtist: trackOrSource.albumArtist,
         duration: duration,
         albumArt: getCachedAlbumArt(trackOrSource.artist, trackOrSource.album) || sourceToPlay.albumArt || trackOrSource.albumArt,
-        sources: trackOrSource.sources,
+        sources: currentTrackSourcesForFallback(),
         _playbackContext: trackOrSource._playbackContext,
         _activeResolver: resolverId
       } : { ...sourceToPlay, duration: duration, _playbackContext: trackOrSource._playbackContext, _activeResolver: resolverId };
@@ -2377,15 +2792,11 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
       }
 
       if (!streamUrl && drmFallback) {
-        // No plain stream for this track either: the DRM failure's message.
+        // No plain stream for this track either: fall back to another playable
+        // source if one exists, otherwise surface the DRM failure message.
+        if (playFallbackSource(resolverId, streamLabel, 'no DRM or plain stream')) return;
         console.error(`❌ ${streamLabel}: no plain stream for this track`);
-        if (autoSkipIfAdvancing(`${streamLabel} playback: no DRM or plain stream`)) return;
-        setTrackLoading(false);
-        showConfirmDialog({
-          type: 'error',
-          title: 'Couldn’t play the track',
-          message: `This ${streamLabel} track didn’t start. Try another source, or try again.`
-        });
+        await endFallbackChain(resolverId, `${streamLabel} playback: no DRM or plain stream`, PLAY_START_FAILED_MESSAGE);
         return;
       }
       if (!streamUrl) {
@@ -2400,6 +2811,82 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
         return;
       }
 
+      // Ask the server what it will send before the element does
+      // (lib/stream-url-probe.js): a saved source the server no longer has
+      // answers 200 with an error document, and the element reports that as a
+      // failure a moment later — a play that visibly fails, then re-resolves
+      // and starts again. Re-resolving here means the dead id never reaches the
+      // player at all. A request that cannot complete (offline, CORS, a HEAD the
+      // server refuses, a slow server) is NOT a verdict: the URL plays as it
+      // always did and the element decides.
+      if (!drmFallback && streamUrl) {
+        const verdict = await streamUrlVerdict(typeof fetch === 'function' ? fetch : null, streamUrl);
+        if (playbackGenerationRef.current !== thisGeneration) {
+          console.log('⏹️ Playback request superseded during the stream check, aborting');
+          return;
+        }
+        // A gateway's 502/503/504 (#1810): the server can't be reached, which
+        // is no reason to ask the plug-in again. The next source plays.
+        if (verdict === 'unreachable') {
+          console.warn(`📡 ${streamLabel}: the server can't be reached (a gateway error); trying the next source`);
+          if (playFallbackSource(resolverId, streamLabel, 'the server can’t be reached')) return;
+          await endFallbackChain(resolverId, `${streamLabel} playback: the server can't be reached`, unreachableStreamServerMessage(streamLabel));
+          return;
+        }
+        if (verdict === 'gone') {
+          console.log(`📡 ${streamLabel}: the saved source isn't there any more, asking again before playing`);
+          const fresh = await reResolveStreamSource(resolverId, trackOrSource);
+          if (playbackGenerationRef.current !== thisGeneration) {
+            console.log('⏹️ Playback request superseded while re-resolving, aborting');
+            return;
+          }
+          if (fresh) {
+            sourceToPlay = fresh;
+            trackOrSource = { ...trackOrSource, sources: { ...(trackOrSource.sources || {}), [resolverId]: fresh } };
+            let freshUrl = null;
+            try {
+              freshUrl = resolver.getStreamUrl ? await resolver.getStreamUrl(fresh, config) : null;
+            } catch (e) {
+              console.warn(`📡 ${streamLabel} getStreamUrl (fresh source) failed:`, e?.message || e);
+            }
+            if (freshUrl) {
+              streamUrl = freshUrl;
+              console.log(`📡 ${streamLabel}: playing the source it names now`);
+            } else {
+              // The plug-in named a source but cannot build a URL for it now
+              // (the server left the library selection, the config lost a
+              // field). The URL just proved dead must not be played: take
+              // another source, or say so the way the no-URL path does.
+              streamUrl = null;
+              if (playFallbackSource(resolverId, streamLabel, 'no stream URL for the fresh source')) return;
+              setTrackLoading(false);
+              showConfirmDialog({
+                type: 'error',
+                title: `${streamLabel} Not Configured`,
+                message: `Could not get a stream URL from ${streamLabel} for this track. Check its settings in Settings › Plug-Ins (server reachable, signed in, library selected) and try again.`
+              });
+              return;
+            }
+          } else {
+            // Nothing new: the source is gone for good (#1775). The URL just
+            // judged gone is never played. It is a refused source: the track
+            // plays from its next source by the user's order, with no notice
+            // (they never picked this one). With none, an advance skips it and
+            // anything else stops on it and says why. The attempt is marked so
+            // nothing asks this plug-in again for the track this session.
+            const askedKey = staleSourceAttemptKey(trackOrSource, resolverId);
+            if (askedKey) staleSourceRecoveryRef.current.add(askedKey);
+            if (playFallbackSource(resolverId, streamLabel, 'the saved source is gone', { quiet: true })) return;
+            await endFallbackChain(resolverId, `${streamLabel} playback: the saved source is gone`, staleStreamSourceMessage(streamLabel));
+            return;
+          }
+        }
+      }
+
+      // This play owns the loading state now; a re-ask left in flight by a
+      // superseded play must not keep it (or hold it back).
+      staleStreamReAskRef.current = false;
+
       try {
         // Tag which stream resolver owns the element: both play http(s) URLs,
         // so the element's src alone cannot tell them apart for error dialogs.
@@ -2410,15 +2897,27 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
         audioRef.current.volume = effectiveVolume / 100;
         console.log(`🔊 Applied ${streamLabel} volume: ${volumeToApply}% -> ${effectiveVolume.toFixed(1)}%${isMutedRef.current ? ' [MUTED]' : ''}`);
 
+        streamStartedRef.current = false;
         audioRef.current.load();
         // Before metadata, this sets where playback starts.
         if (startAt > 0) audioRef.current.currentTime = startAt;
 
-        await audioRef.current.play();
+        // A server that takes the connection and sends nothing would leave
+        // play() pending for as long as Chromium waits (#1810): past
+        // PRE_PLAY_STALL_TIMEOUT_MS it is a server that can't be reached, as
+        // on mobile, and the next source plays.
+        const start = await startsWithin(audioRef.current.play(), PRE_PLAY_STALL_TIMEOUT_MS);
 
         // Check if another play request superseded this one while the stream was starting
         if (playbackGenerationRef.current !== thisGeneration) {
           console.log('⏹️ Playback request superseded during Subsonic start, aborting');
+          return;
+        }
+        if (start === 'stalled') {
+          console.warn(`📡 ${streamLabel}: no audio after ${PRE_PLAY_STALL_TIMEOUT_MS / 1000} s; the server can't be reached`);
+          abortStalledElement();
+          if (playFallbackSource(resolverId, streamLabel, 'no audio in time')) return;
+          await endFallbackChain(resolverId, `${streamLabel} playback: no audio in time`, unreachableStreamServerMessage(streamLabel));
           return;
         }
 
@@ -2433,7 +2932,7 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
           albumArtist: trackOrSource.albumArtist,
           duration: duration,
           albumArt: getCachedAlbumArt(trackOrSource.artist, trackOrSource.album) || sourceToPlay.albumArt || trackOrSource.albumArt,
-          sources: trackOrSource.sources,
+          sources: currentTrackSourcesForFallback(),
           _playbackContext: trackOrSource._playbackContext,
           _activeResolver: resolverId
         } : { ...sourceToPlay, duration: duration, _playbackContext: trackOrSource._playbackContext, _activeResolver: resolverId };
@@ -2458,20 +2957,18 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
       } catch (error) {
         console.error(`❌ ${streamLabel} playback error:`, error);
         // A failed load rejects play() AND fires the element's 'error' event.
-        // The error listener owns that UX (auto-skip in advance contexts,
-        // dialog otherwise) — don't double-handle it here or auto-advance
-        // fires twice.
-        if (audioRef.current?.error) {
-          setTrackLoading(false);
+        // The error listener owns that UX for html5Stream resolvers (auto-skip
+        // in advance contexts, dialog otherwise) — don't double-handle it here.
+        // Widevine drmFallback isn't an html5Stream owner in the listener, so it
+        // continues to playFallbackSource / error UI here.
+        if (audioRef.current?.error && !drmFallback) {
+          // A dead source's re-ask is already in flight: the playbar keeps
+          // loading until it either replays or stops on the track itself.
+          if (!staleStreamReAskRef.current) setTrackLoading(false);
           return;
         }
-        if (autoSkipIfAdvancing(`${streamLabel} playback: ${error.message}`)) return;
-        setTrackLoading(false);
-        showConfirmDialog({
-          type: 'error',
-          title: 'Couldn’t play the track',
-          message: `This ${streamLabel} track didn’t start. Try another source, or try again.`
-        });
+        if (playFallbackSource(resolverId, streamLabel, error && error.message)) return;
+        await endFallbackChain(resolverId, `${streamLabel} playback: ${error && error.message}`, PLAY_START_FAILED_MESSAGE);
       }
       return;
     }
@@ -2527,7 +3024,7 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
           albumArtist: trackOrSource.albumArtist,
           duration: playbackDurationSeconds(sourceToPlay, trackOrSource),
           albumArt: getCachedAlbumArt(trackOrSource.artist, trackOrSource.album) || sourceToPlay.albumArt || trackOrSource.albumArt,
-          sources: trackOrSource.sources,
+          sources: currentTrackSourcesForFallback(),
           _playbackContext: trackOrSource._playbackContext, // Preserve playback context
           _activeResolver: resolverId // Track which resolver is actually playing
         } :
@@ -2636,7 +3133,7 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
             albumArtist: trackOrSource.albumArtist,
             duration: playbackDurationSeconds(sourceToPlay, trackOrSource),
             albumArt: getCachedAlbumArt(trackOrSource.artist, trackOrSource.album) || sourceToPlay.albumArt || trackOrSource.albumArt,
-            sources: trackOrSource.sources,
+            sources: currentTrackSourcesForFallback(),
             _playbackContext: trackOrSource._playbackContext, // Preserve playback context
             _activeResolver: resolverId // Track which resolver is actually playing
           } :
@@ -2728,7 +3225,7 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
               album: trackOrSource.album,
               albumArtist: trackOrSource.albumArtist,
               duration: playbackDurationSeconds(sourceToPlay, trackOrSource),
-              sources: trackOrSource.sources,
+              sources: currentTrackSourcesForFallback(),
               _playbackContext: trackOrSource._playbackContext, // Preserve playback context
               _activeResolver: resolverId // Track which resolver is actually playing
             } : { ...sourceToPlay, duration: playbackDurationSeconds(sourceToPlay, trackOrSource), _playbackContext: trackOrSource._playbackContext, _activeResolver: resolverId };
@@ -2850,28 +3347,15 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
           }
         }
 
-        // No fallback available or non-Spotify/Apple Music failure - show re-resolve dialog
-        if (!trackOrSource._spotifyFallback && !trackOrSource._appleMusicFallback && sourceToPlay.artist && sourceToPlay.title) {
-          console.log('🔄 Attempting to re-resolve track with fresh sources...');
-          const artistName = sourceToPlay.artist;
-          const trackData = { position: sourceToPlay.position || 1, title: sourceToPlay.title, length: sourceToPlay.duration };
-
-          // Force refresh to bypass cache
-          await resolveTrack(trackData, artistName, { forceRefresh: true });
-
-          if (autoSkipIfAdvancing('playback failed; re-resolved in background')) return;
-          // Name the resolver: a bare "Playback failed" gave no clue which
-          // source refused the track (a resolver author read it as a Parachord
-          // bug while his own play() was returning false).
-          showConfirmDialog({
-            type: 'info',
-            title: 'Track re-resolved',
-            message: `Playback via ${resolver.name} failed, so the track has been re-resolved with fresh sources. Try playing it again.\n\nIf it keeps failing, use Help › Copy Diagnostic Log and include it when you report the problem.`
-          });
-        } else {
-          // The last source of a fallback chain failed too: stop on the track.
-          holdFailedTrack();
-        }
+        // The track's next saved source by the user's order, then, with none
+        // left, one look-up without the plug-ins that failed, playing what
+        // that finds (#1810). It used to be looked up again with every
+        // plug-in, and a "Track re-resolved, try playing it again" dialog
+        // asked for another tap. The log still names the plug-in whose
+        // play() refused.
+        console.log(`🔄 ${resolver.name} couldn't play "${trackOrSource.title}"`);
+        if (playFallbackSource(resolverId, resolver.name, 'play() refused')) return;
+        await endFallbackChain(resolverId, `${resolver.name} play() failed`, PLAY_START_FAILED_MESSAGE);
       }
     } catch (error) {
       // A plugin refusing for the account's plan (plan-ineligible, see
@@ -2886,23 +3370,11 @@ function usePlaybackEngine({// --- Hook objects (slice 1 & 2 composables) ---
       if (stopIfOffline({ needsNetwork: !resolver.capabilities?.local })) return;
       if (recoverFailedSwitch(`${resolver.name}: ${error && error.message}`)) return;
 
-      // On error, also try to re-resolve. This path used to be silent: the
-      // spinner cleared and nothing happened. Say what failed, same as the
-      // play()-returned-false path above, and respect auto-advance.
-      if (sourceToPlay.artist && sourceToPlay.title) {
-        console.log('🔄 Playback error - attempting to re-resolve...');
-        const artistName = sourceToPlay.artist;
-        const trackData = { position: sourceToPlay.position || 1, title: sourceToPlay.title, length: sourceToPlay.duration };
-        await resolveTrack(trackData, artistName, { forceRefresh: true });
-        if (autoSkipIfAdvancing('playback error; re-resolved in background')) return;
-        showConfirmDialog({
-          type: 'error',
-          title: 'Track re-resolved',
-          message: `Playback via ${resolver.name} hit an error (${error?.message || error}), so the track has been re-resolved with fresh sources. Try playing it again.`
-        });
-      } else {
-        holdFailedTrack();
-      }
+      // The same end as a play() that refused (#1810): the track's next
+      // saved source first, then one live re-resolve.
+      if (playFallbackSource(resolverId, resolver.name, error && error.message)) return;
+      setTrackLoading(true);
+      await endFallbackChain(resolverId, `${resolver.name}: ${error && error.message}`, PLAY_START_FAILED_MESSAGE);
     }
   };
 

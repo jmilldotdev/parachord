@@ -29,6 +29,7 @@ const { pluginMatchesQuery } = require('../lib/plugin-search');
 const { pluginSwitchState } = require('../lib/plugin-switch');
 const { playbackQualityCopy } = require('../lib/playback-quality-line');
 const { DISCORD_PRESENCE_STATUS_LABELS, discordPresenceStatusTone } = require('../lib/discord-presence-status');
+const { BackupSettingsTab } = require('./backup-settings');
 
 // Raycast's brand colour and gradient (its extension's info card).
 const RAYCAST_COLOR = BRAND_COLORS.raycast;
@@ -38,7 +39,10 @@ const SETTINGS_PAGE_HANDLERS = [
   'confirmAsync',
   'copyParachordLink',
   'handleCleanupDuplicatePlaylists',
+  'handleFullRestoreFailed',
+  'handleFullRestoreStart',
   'handleInstallResolver',
+  'handlePlaylistRestoredFromBackup',
   'handleResolverDragEnd',
   'handleResolverDragEnter',
   'handleResolverDragLeave',
@@ -66,6 +70,7 @@ const SettingsPage = React.memo(function SettingsPage(props) {
     authPortInput,
     authServerStatus,
     cleanupDuplicatesState,
+    closeToTray,
     confirmAsync,
     copyParachordLink,
     currentTrack,
@@ -74,7 +79,10 @@ const SettingsPage = React.memo(function SettingsPage(props) {
     dragOverResolver,
     draggedResolver,
     handleCleanupDuplicatePlaylists,
+    handleFullRestoreFailed,
+    handleFullRestoreStart,
     handleInstallResolver,
+    handlePlaylistRestoredFromBackup,
     handleResolverDragEnd,
     handleResolverDragEnter,
     handleResolverDragLeave,
@@ -118,6 +126,7 @@ const SettingsPage = React.memo(function SettingsPage(props) {
     scrobblingEnabled,
     setAuthPortInput,
     setAuthServerStatus,
+    setCloseToTray,
     setDiscordPresenceEnabled,
     setDiscordPresenceState,
     setExtensionInfoOpen,
@@ -141,6 +150,7 @@ const SettingsPage = React.memo(function SettingsPage(props) {
     setSkipExternalPrompt,
     setSkipUnplayablePrompt,
     setSkipUnsavedFriendWarning,
+    setTrayActive,
     setUiZoom,
     settingsTab,
     showConfirmDialog,
@@ -152,6 +162,8 @@ const SettingsPage = React.memo(function SettingsPage(props) {
     startNwayMigration,
     syncProviderConfig,
     themePref,
+    trayActive,
+    traySupported,
     uiZoom,
   } = props;
   // Which plug-ins follow Playback Quality, in its section's words (#1608).
@@ -198,7 +210,7 @@ const SettingsPage = React.memo(function SettingsPage(props) {
               React.createElement('nav', { 'aria-label': 'Settings sections', style: { padding: '0 12px' } },
               // The sidebar's nav item (components/nav-item.js), in the accent:
               // Settings had its own look with a left bar.
-              ...[['plugins', 'Plug-Ins'], ['general', 'General'], ['about', 'About']].map(([tab, label]) =>
+              ...[['plugins', 'Plug-Ins'], ['general', 'General'], ['backup', 'Backup'], ['about', 'About']].map(([tab, label]) =>
                 React.createElement(NavItem, { key: tab, page: 'home', label, active: settingsTab === tab, onClick: () => setSettingsTab(tab) }))
             )
           ),
@@ -815,6 +827,34 @@ const SettingsPage = React.memo(function SettingsPage(props) {
                         { value: '1.5', label: 'Largest (150%)' }
                       ]
                     }))),
+                // System Tray Section (Linux only)
+                traySupported && React.createElement(SettingsSection, {
+                  title: 'System Tray',
+                  description: 'Control how Parachord behaves in the system tray',
+                },
+                  React.createElement(SettingRow, {
+                    label: 'Close to tray',
+                    hint: trayActive
+                      ? 'Keep Parachord running in the system tray when you close the window. Only works when a system tray is available (on GNOME, the AppIndicator extension). Use Quit from the menu or tray icon to exit.'
+                      : 'No system tray detected in this session. Close to tray only works when a system tray is available (on GNOME, install the AppIndicator extension). Closing the window will quit Parachord until one is running.',
+                  },
+                    React.createElement(Switch, {
+                      checked: Boolean(closeToTray),
+                      onToggle: async () => {
+                        const prev = closeToTray;
+                        const next = !prev;
+                        const trayBridge = window.electron?.tray;
+                        if (!trayBridge?.setCloseToTray) return;
+                        setCloseToTray(next);
+                        const result = await trayBridge.setCloseToTray(next).catch(() => null);
+                        if (result && typeof result.closeToTray === 'boolean') {
+                          setCloseToTray(result.closeToTray);
+                          if (typeof result.active === 'boolean') setTrayActive(result.active);
+                        } else {
+                          setCloseToTray(prev);
+                        }
+                      },
+                    }))),
                 // Cache Management Section - refined card
                 React.createElement(SettingsSection, { title: 'Cache Management', description: 'Clear cached data to free up space or fix display issues' },
 React.createElement(SettingRow, { label: 'Clear cache', hint: 'Removes cached artist images, album art and service responses. Pages load more slowly until they’re fetched again.' },
@@ -855,12 +895,12 @@ React.createElement(SettingRow, { label: 'Clear cache', hint: 'Removes cached ar
                   title: 'Playback Quality',
                   description: qualityCopy.description
                 },
-                  React.createElement(SettingRow, { label: 'Quality', hint: 'Apple Music has two levels: Data saver plays its lower bitrate, every other level its best. When Apple Music plays through macOS, the Music app’s quality setting applies instead.' },
-React.createElement(Select, { value: playbackQuality, onChange: (v) => setPlaybackQuality(v), options: [{ value: 'max', label: 'Max (best available, lossless where playable)' }, { value: 'high', label: 'High (up to 500 kbps)' }, { value: 'standard', label: 'Standard (up to 200 kbps)' }, { value: 'saver', label: 'Data saver (up to 100 kbps)' }] })),
+                  React.createElement(SettingRow, { label: 'Quality', hint: 'Apple Music has two levels: Low plays its lower bitrate, every other level its best. When Apple Music plays through macOS, the Music app’s quality setting applies instead.' },
+React.createElement(Select, { value: playbackQuality, onChange: (v) => setPlaybackQuality(v), options: [{ value: 'max', label: 'Ultra (best available, lossless where playable)' }, { value: 'high', label: 'High (up to 500 kbps)' }, { value: 'standard', label: 'Standard (up to 200 kbps)' }, { value: 'saver', label: 'Low (up to 100 kbps)' }] })),
                   React.createElement(SettingRow, { label: 'Adjust to your connection', hint: `${qualityCopy.adjustPrefix} Lowers quality when your connection is slow, never above the level you chose.` },
                     React.createElement(Switch, { checked: playbackAbr === true, onToggle: () => setPlaybackAbr(playbackAbr !== true) })
                   ),
-                  React.createElement(SettingRow, { label: 'Prefer Dolby Atmos mixes', hint: `${qualityCopy.atmosPrefix} Plays the 5.1 core of a track’s Atmos mix when there is one. This isn’t full Atmos: it’s mixed down on stereo output, and it plays instead of lossless FLAC when quality is Max.` },
+                  React.createElement(SettingRow, { label: 'Prefer Dolby Atmos mixes', hint: `${qualityCopy.atmosPrefix} Plays the 5.1 core of a track’s Atmos mix when there is one. This isn’t full Atmos: it’s mixed down on stereo output, and it plays instead of lossless FLAC when quality is Ultra.` },
                     React.createElement(Switch, { checked: playbackSpatial === true, onToggle: () => setPlaybackSpatial(playbackSpatial !== true) })
                   )
                 ),
@@ -1193,7 +1233,7 @@ React.createElement(Switch, { checked: showDiscoveryBadges, onToggle: async () =
                         }
                       } })),
                   // Refresh Shuffleupagus suggestions on every visit toggle
-                  React.createElement(SettingRow, { label: 'Refresh Shuffleupagus suggestions on every visit', hint: 'Ask Shuffleupagus for new album and artist suggestions each time you open Home or the Recommendations page. When off, they stay until you press Refresh' },
+                  React.createElement(SettingRow, { label: 'Refresh Shuffleupagus suggestions on every visit', hint: 'Ask Shuffleupagus for new album and artist suggestions each time you open Home or the Recommendations page. When off, they stay until you press Refresh on the Recommendations page' },
 React.createElement(Switch, { checked: homeSuggestionsAutoRefresh, onToggle: async () => {
                         const newValue = !homeSuggestionsAutoRefresh;
                         homeSuggestionsAutoRefreshRef.current = newValue;
@@ -1391,6 +1431,14 @@ React.createElement('div', { style: { display: 'flex', flexDirection: 'column' }
                 )
               ) // Close space-y-8 wrapper
             ),
+
+            // Backup Tab (Settings › Backup, .pcbackup, #1746)
+            settingsTab === 'backup' && React.createElement(BackupSettingsTab, {
+              onFullRestoreStart: handleFullRestoreStart,
+              onFullRestoreFailed: handleFullRestoreFailed,
+              onPlaylistRestored: handlePlaylistRestoredFromBackup,
+              showToast,
+            }),
 
             // About Tab
             settingsTab === 'about' && React.createElement('div', {

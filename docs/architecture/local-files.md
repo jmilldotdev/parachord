@@ -38,6 +38,10 @@ Hovering the track title in the now-playing bar shows the exact stream parameter
 
 **Deliberately NOT stored in the scan DB.** The info is parsed at play time: the renderer's backfill effect (app.js, next to the album-art backfill in the currentTrack effects cluster) sees that the playing resolver declares `capabilities.local` (Local Files; see "The `local` capability" below), calls `window.electron.localFiles.getStreamInfo(filePath)` (`localFiles:stream-info` IPC → `LocalFilesService.getStreamInfo` → `MetadataReader.getStreamInfo`), and attaches the result to that resolver's source, `currentTrack.sources.localfiles.streamQuality` — in-memory only, never written to the track-sources cache. (The playing-track clone does ride along in the saved queue; the backfill deliberately re-reads and deep-compares on every run instead of early-returning, so a restored session self-heals if the file changed while the app was closed.) Rationale: every file works on day one (DB columns would leave rows indexed before the feature with NULL bit depth until each file changed or got rescanned), no schema migration, and the file is the source of truth. `bitrate` is normalized to kbps once at capture (music-metadata reports bits/sec). The service caches per (path, mtime) so replays/scrubs are free. If a future non-playback surface needs this (e.g. a quality column in the library view), scan-time capture can be added then — don't add it speculatively.
 
+### Tag editing
+
+The tag editor saves through `saveId3Tags` (`local-files/index.js`), which hands the edited fields to `writeTags` (`local-files/tag-writer.js`). `writeTags` uses `music-metadata`, the same library the scanner reads with, so tags are written to every format it can write (MP3, FLAC, MP4, Ogg, WAV and others), not only MP3. Fields which are not edited are kept. An ID3v2.2 or ID3v2.3 tag is rewritten as ID3v2.4, with the fields read from it written back. For a format which cannot be written (such as AIFF) only the database row is updated, and the result carries a `warning`.
+
 ### Cadences
 
 - **Foreground:** chokidar real-time watcher per folder, `awaitWriteFinish` 2s, 2s debounce on event batches.
@@ -98,6 +102,14 @@ Whole words, not substrings, because the `getAlbumArt` step accepts any result w
 Until 2026-11 it kept only ASCII. "光" and "宇多田ヒカル" were stored and searched as nothing: a link to either matched every row and picked from the first 50, so a track outside those was never found, every non-Latin album fell into one group in `searchAlbums`, and "Björk" was stored as "bjrk". A query or title that normalizes to nothing (only punctuation or emoji) now returns no rows from `search` and `resolve`, since an empty `LIKE` pattern matches everything.
 
 **When `normalize()` changes, bump `NORMALIZED_COLUMNS_VERSION`.** A file that hasn't changed is never scanned again, so the stored values don't fix themselves. `rewriteNormalizedColumns` runs at startup when `PRAGMA user_version` is below that constant, rewrites the rows that differ and sets the version in one transaction. If it fails, the rows keep their old values, the library still opens, and the next start tries again. It blocks the main process once: at 150k tracks, about 0.2 s when few rows change and about 1.7 s when all of them do.
+
+### Finding the file for a named track
+
+`LocalFilesDatabase.resolve(artist, track, album)` returns every file that could be the track, best first and at most 50, and the Local Files plug-in (1.3.0) hands them all over with their album and ISRC; the app picks with `pickResolveAnswer` (parachord#1258 step 2, #1739). It used to hand over the first row, so a live copy could play for the studio one when the request named no album or the file's album had an edition label.
+
+**It finds what the app's gate accepts.** SQL narrows by title and `validateResolvedTrack` (`sync-providers/confidence-scoring.js`) decides, so there is no second copy of the rule. Until 2026-12 the query needed the file's tags to contain the whole name as asked, and missed 25 of the 29 spellings the gate accepts in `tests/helpers/artist-credit-vectors.js` and a few more: a file tagged "Simon & Garfunkel" was never found for "Simon and Garfunkel", nor one tagged with only the main artist for "A feat. B". The narrowing must keep every row the gate would accept; `tests/resolver/localfiles-resolve-list.test.js` checks that through the plug-in, the service and a real SQLite file.
+
+**Cost.** Every lookup scans the library's titles on the main process, so the scan reads `idx_tracks_title` rather than whole rows: about 23 ms at 150k tracks for an ordinary title, against 18 ms before, and 35 to 55 ms when thousands of titles share the word. Only the first 5 rows have their cover read from the file; the rest carry one already extracted. A lookup that fails throws, because an empty list is saved as the library not having the song.
 
 ### Album queries for the catalog fallback
 

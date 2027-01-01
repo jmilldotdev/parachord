@@ -154,7 +154,9 @@ describe('handlePlay on a row marked no match', () => {
   const HIT = { id: 'x', title: 'Song', artist: 'Erykah Badu & The Alchemist' };
 
   beforeEach(() => {
-    jest.spyOn(console, 'log').mockImplementation(() => {});
+    // mockClear: the test setup already mocks console.log, so its calls would
+    // carry over from the test before.
+    jest.spyOn(console, 'log').mockImplementation(() => {}).mockClear();
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
   });
@@ -169,6 +171,49 @@ describe('handlePlay on a row marked no match', () => {
     expect(resolver.search).toHaveBeenCalled();
     expect(queueTrackSources).toHaveBeenCalledWith('t1', expect.objectContaining({ testres: expect.anything() }), expect.anything());
     expect(titles(showConfirmDialog)).not.toContain('No enabled source');
+  });
+
+  // #1808: the row draws a match the track came with before its lookup is done.
+  describe('a track that comes with its own service id', () => {
+    const known = () => ({ ...track({}), appleMusicId: '123' }); // a play fills in its sources
+    const appleMusic = () => ({ ...resolverFinding([HIT]), id: 'applemusic' });
+
+    test('clicking that icon plays that match, with no search', async () => {
+      const resolver = appleMusic();
+      const { handlePlay } = engineWith(resolver);
+      await handlePlay({ ...known(), preferredResolver: 'applemusic' }).catch(() => {});
+      expect(resolver.search).not.toHaveBeenCalled();
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Selected applemusic'));
+    });
+
+    test('a plain play still asks every service, so the source order decides', async () => {
+      const resolver = appleMusic();
+      const { handlePlay } = engineWith(resolver);
+      await handlePlay(known()).catch(() => {});
+      expect(resolver.search).toHaveBeenCalled();
+    });
+
+    test('a plain play keeps that match when the search misses it', async () => {
+      const resolver = { ...appleMusic(), search: jest.fn(async () => []) };
+      const { handlePlay } = engineWith(resolver);
+      await handlePlay(known()).catch(() => {});
+      expect(resolver.search).toHaveBeenCalled();
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Selected applemusic'));
+    });
+
+    test('but not when that service has just failed', async () => {
+      const resolver = { ...appleMusic(), search: jest.fn(async () => []) };
+      const { handlePlay } = engineWith(resolver);
+      await handlePlay({ ...known(), _fallbackExcluded: ['applemusic'] }).catch(() => {});
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('Selected applemusic'));
+    });
+
+    test('not after a service has failed: the fallback looks again', async () => {
+      const resolver = appleMusic();
+      const { handlePlay } = engineWith(resolver);
+      await handlePlay({ ...known(), preferredResolver: 'applemusic', _fallbackExcluded: ['applemusic'] }).catch(() => {});
+      expect(resolver.search).toHaveBeenCalled();
+    });
   });
 
   test('says no source was found, not that the settings are wrong, when nothing matches', async () => {
@@ -269,7 +314,11 @@ describe('handlePlay on a row marked no match', () => {
       expect(titles(showConfirmDialog)).toEqual([]);
     });
 
-    test('online, a refused play while advancing still re-resolves and skips on', async () => {
+    // #1810: the one look-up after every source failed leaves out the plug-ins
+    // that failed; with this harness's single plug-in nobody is left to ask,
+    // so the track's sources failed while it answered (SOURCE_FAILED), and an
+    // advancing queue skips on.
+    test('online, a refused play while advancing skips on', async () => {
       setOnline(true);
       const handleNext = jest.fn();
       const resolveTrack = jest.fn(async () => ({}));
@@ -277,7 +326,7 @@ describe('handlePlay on a row marked no match', () => {
       await handlePlay({ ...playableTrack(), _playbackContext: { type: 'spinoff' } }).catch(() => {});
       jest.runAllTimers();
 
-      expect(resolveTrack).toHaveBeenCalled();
+      expect(resolveTrack).not.toHaveBeenCalled();
       expect(handleNext).toHaveBeenCalled();
       expect(trackNeedsExplicitStart.current).toBe(false);
       expect(toasts(showToast)).not.toContain(OFFLINE);

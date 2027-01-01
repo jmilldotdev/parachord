@@ -5,6 +5,7 @@
  * activeSyncs cancellation wiring end-to-end.
  */
 
+const { updateCollectionFile } = require('../../main-process/collection-file');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -13,7 +14,7 @@ const { registerSyncStartIpc } = require('../../main-process/ipc/sync-start');
 
 const SPOTIFY_SCOPES = ['user-library-read', 'user-follow-read', 'playlist-read-private'];
 
-function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', generatedToken = 'AM-DEV', SyncEngineSyncGate = null, syncLinks = () => ({}), shortCircuit = () => true, stagger = ({ selectedRemote }) => selectedRemote, allProviders = null, channelOverrides = {} } = {}) {
+function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', generatedToken = 'AM-DEV', SyncEngineSyncGate = null, syncLinks = () => ({}), shortCircuit = () => true, stagger = ({ selectedRemote }) => selectedRemote, allProviders = null, channelOverrides = {}, collection = { tracks: [], albums: [], artists: [] }, syncData = null } = {}) {
   const store = {
     data: { ...storeData },
     // A copy, like electron-store (conf parses the file on every get).
@@ -52,12 +53,14 @@ function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', g
     syncDataType: async (...args) => {
       calls.syncDataType.push(args);
       if (SyncEngineSyncGate) await SyncEngineSyncGate;
+      if (syncData) return syncData(args[2], args[3]);
       return { data: [], stats: { added: 0, removed: 0, updated: 0 } };
     },
   };
 
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-start-userdata-'));
-  fs.writeFileSync(path.join(userDataDir, 'collection.json'), JSON.stringify({ tracks: [], albums: [], artists: [] }));
+  const collectionPath = path.join(userDataDir, 'collection.json');
+  fs.writeFileSync(collectionPath, JSON.stringify(collection));
   const app = { getPath: () => userDataDir };
 
   registerSyncStartIpc({
@@ -67,13 +70,18 @@ function makeHarness({ provider = {}, storeData = {}, spotifyToken = 'SP-TOK', g
     app,
     ensureValidSpotifyToken: async () => spotifyToken,
     getGeneratedMusicKitToken: async () => generatedToken,
-    writeCollectionAtomic: async (p, collection) => { calls.collectionWrites.push({ p, collection }); },
+    // The real queued read-and-write (#1816), recording what it wrote.
+    updateCollectionFile: async (p, update) => {
+      const next = await updateCollectionFile(p, update);
+      calls.collectionWrites.push({ p, collection: next });
+      return next;
+    },
     getSyncLinks: syncLinks,
     setSyncLink: (...args) => calls.links.push(args),
     legacyPlaylistSyncEnabled: () => true,
     getChannelOverride: (id) => channelOverrides[id],
   });
-  return { handlers, store, event, sent, calls, providerObj };
+  return { handlers, store, event, sent, calls, providerObj, collectionPath };
 }
 
 describe('registration + sync:get-providers', () => {
@@ -243,10 +251,10 @@ describe('sync:start finds mirrors deleted on the provider (#1269)', () => {
   test('saves the flag on a confirmed deleted mirror, and only there', async () => {
     const asked = [];
     const { result, harness } = await run({
-      playlistStatus: async (id, token) => { asked.push([id, token]); return { exists: false, isPublic: null }; },
+      playlistStatus: async (id, token) => { asked.push([id, token]); return { exists: id !== 'gone', isPublic: null }; },
     });
     expect(result.success).toBe(true);
-    expect(asked).toEqual([['gone', 'LB-TOK']]);
+    expect(asked).toEqual([['gone', 'LB-TOK'], ['there', 'LB-TOK']]);
     const saved = harness.store.data.local_playlists;
     expect(saved.find((p) => p.id === 'deleted').syncedTo.listenbrainz.pendingAction).toBe('remote-deleted');
     expect(saved.find((p) => p.id === 'kept').syncedTo.listenbrainz.pendingAction).toBeUndefined();
@@ -256,6 +264,21 @@ describe('sync:start finds mirrors deleted on the provider (#1269)', () => {
     const { result, harness } = await run({ playlistStatus: async () => ({ exists: true, isPublic: false }) });
     expect(result.success).toBe(true);
     expect(harness.store.data.local_playlists.find((p) => p.id === 'deleted').syncedTo.listenbrainz.pendingAction).toBeUndefined();
+  });
+
+  test('a service that 404s every playlist flags none (#1719)', async () => {
+    const { result, harness } = await run({ playlistStatus: async () => ({ exists: false, isPublic: null }) });
+    expect(result.success).toBe(true);
+    expect(harness.store.data.local_playlists.find((p) => p.id === 'deleted').syncedTo.listenbrainz.pendingAction).toBeUndefined();
+  });
+
+  test('a flagged mirror back in the list is unflagged (#1719)', async () => {
+    const harness = makeHarness({
+      provider: { fetchPlaylists: async () => ({ playlists: [{ externalId: 'there', name: 'There', tracks: [] }] }) },
+      storeData: { ...LB, local_playlists: [{ id: 'back', title: 'back', syncedTo: { listenbrainz: { externalId: 'there', pendingAction: 'remote-deleted' } } }] },
+    });
+    await harness.handlers.get('sync:start')(event, 'listenbrainz', { settings: { syncPlaylists: true } });
+    expect(harness.store.data.local_playlists.find((p) => p.id === 'back').syncedTo.listenbrainz.pendingAction).toBeUndefined();
   });
 
   test('a failing check does not fail the sync', async () => {
@@ -796,5 +819,87 @@ describe('sync:start marks the copies it already has with their source (#1707 st
     const { result, writes } = await run(2, { failOn: mbid(1) });
     expect(result.success).toBe(true);
     expect(writes.map(([id]) => id)).toEqual([mbid(2)]);
+  });
+});
+
+describe('sync:start keeps what was saved while it ran (#1816)', () => {
+  const { saveCollectionWithBackups } = require('../../main-process/collection-file');
+  const LB_STORE = { 'scrobbler-config-listenbrainz': { userToken: 'LB-TOK' } };
+  const bump = (row) => ({ ...row, syncSources: { ...row.syncSources, listenbrainz: { addedAt: 1, syncedAt: 2 } } });
+  const A = { id: 'a', title: 'Song A', artist: 'Artist', syncSources: { listenbrainz: { addedAt: 1, syncedAt: 1 } } };
+  const D = { id: 'd', title: 'Song D', artist: 'Artist', syncSources: { listenbrainz: { addedAt: 1, syncedAt: 1 } } };
+  const B = { id: 'b', title: 'Song B', artist: 'Artist', syncSources: { listenbrainz: { addedAt: 2, syncedAt: 2 } } };
+
+  async function run(saveDuringSync) {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const h = makeHarness({
+      storeData: LB_STORE,
+      SyncEngineSyncGate: gate,
+      collection: { tracks: [A, D], albums: [], artists: [] },
+      // The service still has A and D (their syncedAt moves) and adds B.
+      syncData: (type, local) => (type === 'tracks'
+        ? { data: [...local.map(bump), B], stats: { added: 1, removed: 0, updated: 0 } }
+        : { data: local, stats: { added: 0, removed: 0, updated: 0 } }),
+    });
+    const started = h.handlers.get('sync:start')(h.event, 'listenbrainz', {});
+    await new Promise((r) => setTimeout(r, 20)); // the sync has read the file and is fetching
+    await saveCollectionWithBackups(h.collectionPath, saveDuringSync);
+    release();
+    const result = await started;
+    return { result, disk: JSON.parse(fs.readFileSync(h.collectionPath, 'utf8')) };
+  }
+
+  test('a song hearted, an album saved and a song removed during the sync stay as they were saved', async () => {
+    const C = { id: 'c', title: 'Song C', artist: 'Artist', syncSources: { manual: { addedAt: 3 } } };
+    const X = { id: 'x', title: 'Album X', artist: 'Artist', syncSources: { manual: { addedAt: 3 } } };
+    const { result, disk } = await run({ tracks: [A, C], albums: [X], artists: [] });
+    expect(result).toMatchObject({ success: true });
+    expect(disk.tracks.map(t => t.id)).toEqual(['a', 'c', 'b']); // d stays removed, c stays, b added
+    expect(disk.tracks[0]).toEqual(bump(A));
+    expect(disk.albums).toEqual([X]);
+  });
+
+  test('the renderer gets the changes, not a whole collection', async () => {
+    const { result } = await run({ tracks: [A, D], albums: [], artists: [] });
+    expect(result.collection).toBeUndefined();
+    expect(result.changes.tracks.added).toEqual([B]);
+    expect(result.changes.tracks.updated.map(u => u.after.id)).toEqual(['a', 'd']);
+    expect(result.changes.albums).toEqual({ added: [], removed: [], updated: [] });
+  });
+
+  test('a row changed during the sync keeps that change and gets the sync\'s too', async () => {
+    const patched = { ...A, spotifyId: 'sp-a', syncSources: { ...A.syncSources, spotify: { addedAt: 1, syncedAt: 5 } } };
+    const { disk } = await run({ tracks: [patched, D], albums: [], artists: [] });
+    expect(disk.tracks[0]).toEqual({ ...patched, syncSources: { ...patched.syncSources, listenbrainz: { addedAt: 1, syncedAt: 2 } } });
+  });
+});
+
+describe('sync:start drops removed albums and artists (#1815)', () => {
+  const LB_STORE = { 'scrobbler-config-listenbrainz': { userToken: 'LB-TOK' } };
+
+  test('each kind filters through its own tombstones, matching the provider\'s own id', async () => {
+    const now = Date.now();
+    const h = makeHarness({
+      provider: { nativeIdKey: 'appleMusicId' },
+      storeData: {
+        ...LB_STORE,
+        removed_track_tombstones: { listenbrainz: { 'song-cat': { removedAt: now } } },
+        removed_album_tombstones: { listenbrainz: { 'album-cat': { removedAt: now } } },
+        removed_artist_tombstones: { listenbrainz: { 'artist-1': { removedAt: now } } },
+      },
+    });
+    await h.handlers.get('sync:start')(h.event, 'listenbrainz', {});
+    const filterFor = (type) => h.calls.syncDataType.find(args => args[2] === type)[7].filterRemote;
+
+    // A library id as externalId, the catalog id under nativeIdKey (Apple Music).
+    expect(filterFor('albums')([
+      { externalId: 'l.lib', appleMusicId: 'album-cat', title: 'Album A' },
+      { externalId: 'l.lib2', appleMusicId: 'album-other', title: 'Album B' },
+    ]).map(a => a.title)).toEqual(['Album B']);
+    expect(filterFor('artists')([{ externalId: 'artist-1' }, { externalId: 'artist-2' }]).map(a => a.externalId)).toEqual(['artist-2']);
+    expect(filterFor('tracks')([{ externalId: 'i.lib', appleMusicId: 'song-cat' }])).toEqual([]);
+    // An album id in the songs' tombstones drops no album: the kinds are apart.
+    expect(filterFor('albums')([{ externalId: 'song-cat' }])).toHaveLength(1);
   });
 });

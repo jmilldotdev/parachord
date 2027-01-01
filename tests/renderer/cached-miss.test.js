@@ -183,12 +183,14 @@ describe('resolveTrack with a stale miss', () => {
       queueTrackSources: jest.fn(),
       // The row's "still looking" mark (lookingSources): a pass-through here.
       whileLooking: (id, n, work) => work,
+      noteFound: () => {},
+      knownSources: require('../../src/renderer/lib/known-sources').knownSources,
       confidenceForSource: () => 1,
       validateCachedSources: jest.fn(),
       // Both named-track helpers resolveTrack now uses: the pick for whatever
       // a plug-in's resolve answered (a list or one track), and the ISRC the
       // request carries for it.
-      pickResolveAnswer: require('../../sync-providers/resolve-answer').pickResolveAnswer,
+      ...require('../../sync-providers/resolve-answer'),
       pickTrackIsrc: (t) => (t && t.isrc) || null,
       collectionTracksRef: ref([]),
       queueCollectionSourceUpdate: jest.fn(),

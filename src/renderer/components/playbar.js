@@ -12,7 +12,7 @@
 // the bar. The markup moved as it was; window is read only inside handlers.
 
 const Icons = require('./icons');
-const { findSavedTrack } = require('../lib/collection-ids');
+const { findSavedSong } = require('../lib/collection-ids');
 const { trackSlug } = require('../lib/track-slug');
 const { playbarShowsTrack } = require('../lib/playbar-art');
 const { playStartPending, pendingSourcePick } = require('../lib/play-state');
@@ -76,7 +76,6 @@ const Playbar = React.memo(function Playbar(props) {
     fetchArtistData,
     formatTime,
     getChatServices,
-    getEffectiveVolume,
     handleDragEnter,
     handleDragLeave,
     handleDragOver,
@@ -331,7 +330,7 @@ const Playbar = React.memo(function Playbar(props) {
               onContextMenu: (e) => {
                 e.preventDefault();
                 if (window.electron?.contextMenu?.showTrackMenu) {
-                  const isInCollection = !!findSavedTrack(collectionData.tracks, currentTrack);
+                  const isInCollection = !!findSavedSong(collectionData.tracks, currentTrack);
                   window.showItemMenu({
                     type: 'track',
                     track: currentTrack,
@@ -671,7 +670,18 @@ const Playbar = React.memo(function Playbar(props) {
               return React.createElement(Button, { variant: 'icon', size: 'sm', tone: 'dark', 'aria-label': 'Save to collection', disabled: true },
                 React.createElement(Icons.Heart, { className: 'w-5 h-5', strokeWidth: 2, fill: 'none' }));
             }
-            const isInCollection = !!findSavedTrack(collectionData.tracks, currentTrack);
+            // Every source known for the track (its own > cached > state): what's
+            // saved with it, and what tells this version from a saved one.
+            const stateSources = currentTrack.id ? trackSources[currentTrack.id] : undefined;
+            const cacheKey = `${(currentTrack.artist || '').toLowerCase()}|${(currentTrack.title || '').toLowerCase()}`;
+            const cachedSources = trackSourcesCache.current[cacheKey]?.sources;
+            const heartTrack = {
+              ...currentTrack,
+              sources: Object.fromEntries(
+                Object.entries({ ...(stateSources || {}), ...(cachedSources || {}), ...(currentTrack.sources || {}) }).filter(([, v]) => v && !v.noMatch)
+              )
+            };
+            const isInCollection = !!findSavedSong(collectionData.tracks, heartTrack);
             return React.createElement(Tooltip, {
               content: isInCollection ? 'Remove from collection' : 'Save to collection',
               position: 'top',
@@ -679,19 +689,10 @@ const Playbar = React.memo(function Playbar(props) {
             },
               React.createElement(Button, { variant: 'icon', size: 'sm', tone: 'dark', className: isInCollection ? '!text-on-dark-love hover:!text-on-dark-love-hover' : '', 'aria-label': isInCollection ? 'Remove from collection' : 'Save to collection', onClick: () => {
                   if (!isInCollection) {
-                    // Get sources from trackSources state as fallback (keyed by track.id)
-                    const stateSources = currentTrack.id ? trackSources[currentTrack.id] : undefined;
-                    // Also check cache
-                    const cacheKey = `${(currentTrack.artist || '').toLowerCase()}|${(currentTrack.title || '').toLowerCase()}`;
-                    const cachedSources = trackSourcesCache.current[cacheKey]?.sources;
-                    // Merge sources: currentTrack.sources > cached > state
-                    const effectiveSources = Object.fromEntries(
-                      Object.entries({ ...(stateSources || {}), ...(cachedSources || {}), ...(currentTrack.sources || {}) }).filter(([, v]) => v && !v.noMatch)
-                    );
-                    addTrackToCollection({ ...currentTrack, sources: effectiveSources });
+                    addTrackToCollection(heartTrack);
                   } else {
                     // Remove from collection (unheart)
-                    removeTrackFromCollection(currentTrack);
+                    removeTrackFromCollection(heartTrack);
                   }
                 } }, React.createElement(Icons.Heart, { className: 'w-5 h-5', strokeWidth: isInCollection ? 0 : 2, fill: isInCollection ? 'currentColor' : 'none' }))
             );
@@ -701,7 +702,7 @@ const Playbar = React.memo(function Playbar(props) {
           // The resolver-derived props below change at most on track/playback-method
           // change, never on a tick.
           (() => {
-            const isSeekDisabled = !currentTrack || browserPlaybackActive;
+            const isSeekDisabled = !currentTrack || browserPlaybackActive || isExternalPlayback;
             const seekTooltip = undefined;
             return React.createElement(PlaybackProgress, {
               subscribe: subscribeProgress,
@@ -775,10 +776,6 @@ const Playbar = React.memo(function Playbar(props) {
                 if (activeResolverId === 'spotify') {
                   setSpotifyVolume(restoredVolume, true);
                 }
-                if (activeResolverId === 'applemusic' && window._appleMusicPreviewAudio) {
-                  const effectiveVol = getEffectiveVolume(restoredVolume, 'applemusic', currentTrackRef.current?.id);
-                  window._appleMusicPreviewAudio.volume = effectiveVol / 100;
-                }
               } else {
                 // Mute: save current volume and set to 0
                 preMuteVolumeRef.current = volume;
@@ -789,9 +786,6 @@ const Playbar = React.memo(function Playbar(props) {
                 }
                 if (activeResolverId === 'spotify') {
                   setSpotifyVolume(0, false);
-                }
-                if (activeResolverId === 'applemusic' && window._appleMusicPreviewAudio) {
-                  window._appleMusicPreviewAudio.volume = 0;
                 }
               }
             };
@@ -861,11 +855,6 @@ const Playbar = React.memo(function Playbar(props) {
                     // Spotify: debounced API call to prevent rate limiting
                     if (activeResolverId === 'spotify') {
                       setSpotifyVolumeDebounced(newVolume, true);
-                    }
-                    // Apple Music: apply volume to preview audio only (native uses system volume)
-                    if (activeResolverId === 'applemusic' && window._appleMusicPreviewAudio) {
-                      const effectiveVol = getEffectiveVolume(newVolume, 'applemusic', currentTrackRef.current?.id);
-                      window._appleMusicPreviewAudio.volume = effectiveVol / 100;
                     }
                   },
                 className: `w-20 ${isDisabled ? 'opacity-50' : ''}`

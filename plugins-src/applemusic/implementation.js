@@ -139,6 +139,7 @@ module.exports = {
       return null;
     };
     var sections = [];
+    var artistGroups = [];
     var addGroup = function (g, depth) {
       var ga = g && g.attributes;
       if (!ga || ga.kind === 'recently-played') return;
@@ -151,9 +152,49 @@ module.exports = {
       var items = contents.map(mapItem).filter(Boolean);
       if (!items.length) return;
       var title = (ga.title && ga.title.stringForDisplay) || 'Apple Music';
-      sections.push({ id: 'applemusic:' + g.id, title: title, items: items });
+      var section = { id: 'applemusic:' + g.id, title: title, items: items };
+      sections.push(section);
+      var ids = ga.title && ga.title.contentIds;
+      if (Array.isArray(ids) && ids.length === 1 && /^\d+$/.test(String(ids[0]))) {
+        artistGroups.push({ artistId: String(ids[0]), section: section });
+      }
     };
     ((body && body.data) || []).forEach(function (g) { addGroup(g, 0); });
+    // "<artist> Fans Like" and "More from <artist>" carry the artist's catalog
+    // id (title.contentIds, #1378), the one structured sign of what a group is
+    // built around; the title is never read for it. Apple's public lookup names
+    // them all in one request. Only an id it calls an artist counts, and with
+    // no answer the groups keep no category, as before.
+    if (artistGroups.length) {
+      var controller = new AbortController();
+      var timer = setTimeout(function () { controller.abort(); }, 5000);
+      try {
+        var lookupIds = artistGroups.map(function (a) { return a.artistId; })
+          .filter(function (id, i, all) { return all.indexOf(id) === i; });
+        var res = await fetch(
+          'https://itunes.apple.com/lookup?id=' + lookupIds.join(',') +
+            '&country=' + ((config && config.storefront) || 'us'),
+          { signal: controller.signal },
+        );
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        var found = await res.json();
+        ((found && found.results) || []).forEach(function (r) {
+          if (!r || r.wrapperType !== 'artist' || !r.artistName) return;
+          artistGroups.forEach(function (a) {
+            if (a.artistId !== String(r.artistId)) return;
+            a.section.category = 'artist';
+            a.section.seedArtist = r.artistName;
+            // An item's own category overrides its section's, and Apple marks
+            // most of these playlists editorial.
+            a.section.items.forEach(function (item) { delete item.category; });
+          });
+        });
+      } catch (e) {
+        console.warn('[AppleMusic] recommendation artists not looked up:', e && e.message);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     console.log('[AppleMusic] recommendations', sections.length, 'sections');
     return { sections: sections };
   },
@@ -217,139 +258,96 @@ module.exports = {
     return { mixes: mixes };
   },
   resolve: async function (artist, track, album, config) {
-    // The platform's gate (validateResolvedTrack in
-    // sync-providers/confidence-scoring.js), copied because an .axe function can't
-    // import it. This plugin doesn't filter with it: the last line still hands back
-    // the top result for the gate to judge. But resolve returns one track, so a wrong
-    // artist ranked above the right one would be all the gate sees.
-    // tests/resolver/plugin-credit-preference.test.js holds this to the shared credit
-    // vectors. Android runs this function too (Tier 2 of its Apple Music resolver), so
-    // no property-escape literal, which would stop the whole function parsing on an
-    // engine without them: the guarded constructor falls back to ASCII, so a non-Latin
-    // name misses here and reaches the top-result fallback.
-    var MARKS = /[̀-ͯ]/g;
-    var NON_ALNUM = /[^a-z0-9]/g;
-    try {
-      MARKS = new RegExp('\\p{M}', 'gu');
-      NON_ALNUM = new RegExp('[^\\p{L}\\p{N}]', 'gu');
-    } catch (e) {}
-    var fold = function (s) {
-      s = (s || '').toString().toLowerCase();
-      if (typeof s.normalize === 'function') s = s.normalize('NFKD');
-      return s.replace(MARKS, '');
+    // The service's results, unfiltered: which one is the track is the app's
+    // choice (parachord#1258 step 2), made by the shared matcher in
+    // sync-providers/resolve-answer.js and track-match.js.
+    //
+    // What stays here is how to ask. One "artist + album" search, kept for a
+    // minute, serves every track on an album, which spares iTunes' rate limit.
+    // It ends the lookup only when it plainly holds this track on this album.
+    // That is not a pick: when in doubt (another spelling, another album's copy
+    // of the song), the "artist + title" search runs too and the app gets both
+    // lists. Every row that ends it is one the app's gate accepts, or the track
+    // would be lost without its own search (applemusic-resolve-list.test.js).
+    //
+    // Android runs this function too, so plain ranges and no property escape,
+    // which would stop the whole function parsing on an engine without them.
+    var letters = function (s) {
+      return (s || '')
+        .toString()
+        .toLowerCase()
+        .replace(/[\s!-\/:-@\[-`{-~\u2010-\u2027]/g, '');
     };
-    var norm = function (s) {
-      return fold(s).replace(NON_ALNUM, '');
+    // A name without the label after it: "(feat. B)", "- 2016 Remaster".
+    var unlabelled = function (s) {
+      return letters((s || '').toString().split(/ [(\[]| - /)[0]);
     };
-    var contains = function (a, b) {
-      return !!a && !!b && (a.indexOf(b) !== -1 || b.indexOf(a) !== -1);
+    // An album's name without the edition labels Apple adds, "(Deluxe Edition)
+    // [2001 Remaster]" or "- Single". Any other label stays: "Album (Live)" is not "Album".
+    var EDITION = /(?: *[(\[][^)\]]*(?:deluxe|expanded|remaster|anniversary|edition|explicit|bonus)[^)\]]*[)\]])+ *$| - (?:single|ep) *$/i;
+    var albumLetters = function (s) {
+      return letters((s || '').toString().replace(EDITION, ''));
     };
-    // The words need a space on both sides, so "Little Feat" and "Malcolm X" stay
-    // whole. The brackets on a title credit are required: "ft" can be title text.
-    var ARTIST_JOIN = /,|&| (?:and|x) | [(\[]?(?:feat\.?|ft\.?|featuring) /i;
-    var TITLE_CREDIT = / *[(\[] *(?:feat|ft|featuring)[. ][^)\]]*[)\]] *$/i;
-    var creditedNames = function (credit) {
-      var parts = fold(credit).split(ARTIST_JOIN);
-      var names = [];
-      for (var p = 0; p < parts.length; p++) {
-        var name = norm(parts[p]);
-        if (name && names.indexOf(name) === -1) names.push(name);
+    var wantArtist = letters(artist);
+    var wantTitle = letters(track);
+    var wantAlbum = albumLetters(album);
+    var holdsTrack = function (rows) {
+      if (!wantArtist || !wantTitle) return false;
+      var byArtist = rows.filter(function (r) {
+        return letters(r.artist).indexOf(wantArtist) !== -1;
+      });
+      var onAlbum = byArtist.filter(function (r) {
+        return albumLetters(r.album) === wantAlbum;
+      });
+      // With no album of that plain name, the labelled one is the one asked
+      // for: Apple has Nirvana's only as "MTV Unplugged In New York (Live
+      // Acoustic)", and asking on would offer Nevermind's studio cuts.
+      if (onAlbum.length === 0) {
+        onAlbum = byArtist.filter(function (r) {
+          return unlabelled(r.album) === wantAlbum;
+        });
       }
-      return names;
+      return onAlbum.some(function (r) {
+        return letters(r.title) === wantTitle || unlabelled(r.title) === wantTitle;
+      });
     };
-    var isSubset = function (a, b) {
-      if (a.length === 0) return false;
-      for (var n = 0; n < a.length; n++) {
-        if (b.indexOf(a[n]) === -1) return false;
-      }
-      return true;
-    };
-    var artistsMatch = function (a, b) {
-      if (contains(norm(a), norm(b))) return true;
-      var namesA = creditedNames(a);
-      var namesB = creditedNames(b);
-      return isSubset(namesA, namesB) || isSubset(namesB, namesA);
-    };
-    var titlesMatch = function (a, b) {
-      if (contains(norm(a), norm(b))) return true;
-      var bare = norm(fold(a).replace(TITLE_CREDIT, ''));
-      return !!bare && bare === norm(fold(b).replace(TITLE_CREDIT, ''));
-    };
-    var matches = function (r) {
-      return !!r && !!r.artist && !!r.title && artistsMatch(r.artist, artist) && titlesMatch(r.title, track);
-    };
-    var targetArtist = norm(artist);
-    var targetTrack = norm(track);
-    var requestedNames = creditedNames(artist);
-    // What the gate accepts is wider than what was asked for: it also takes a shorter
-    // title ("Stay" for "Stay With Me") and one name of a credit. So a result that
-    // holds the whole request goes first, whichever way its credit is joined.
-    var holdsRequest = function (r) {
-      var names = creditedNames(r.artist);
-      return (
-        !!targetTrack &&
-        norm(r.title).indexOf(targetTrack) !== -1 &&
-        ((!!targetArtist && norm(r.artist).indexOf(targetArtist) !== -1) ||
-          (isSubset(names, requestedNames) && isSubset(requestedNames, names)))
-      );
-    };
-    var firstWhere = function (results, test) {
-      for (var i = 0; i < results.length; i++) {
-        if (test(results[i])) return results[i];
-      }
-      return null;
-    };
-    // The album search stops early only for the requested track itself: a looser match
-    // here would end the resolve before the artist + title search below can find it.
-    var matchFromResults = function (results) {
-      return firstWhere(results, holdsRequest);
-    };
-    if (album) {
-      if (!window._amAlbumCache) {
-        window._amAlbumCache = {};
-      }
-      if (!window._amAlbumPending) {
-        window._amAlbumPending = {};
-      }
-      var albumKey = norm(artist + '|' + album);
-      var cached = window._amAlbumCache[albumKey];
-      if (cached) {
-        var match = matchFromResults(cached);
-        if (match) {
-          return match;
+    var albumResults = [];
+    if (wantAlbum) {
+      var cache = window._amAlbumCache || (window._amAlbumCache = {});
+      var pending = window._amAlbumPending || (window._amAlbumPending = {});
+      var albumKey = wantArtist + '|' + wantAlbum;
+      if (cache[albumKey]) {
+        albumResults = cache[albumKey];
+      } else if (pending[albumKey]) {
+        albumResults = await pending[albumKey];
+      } else {
+        pending[albumKey] = this.search(artist + ' ' + album, config);
+        // A search that fails (iTunes refusing, a timeout) must leave the
+        // pending map too: left there, every later track on the album would
+        // await the same rejected search for the rest of the session.
+        try {
+          albumResults = await pending[albumKey];
+        } finally {
+          delete pending[albumKey];
         }
+        cache[albumKey] = albumResults;
+        setTimeout(function () {
+          delete cache[albumKey];
+        }, 60000);
       }
-      if (!cached) {
-        if (window._amAlbumPending[albumKey]) {
-          var albumResults = await window._amAlbumPending[albumKey];
-        } else {
-          var self = this;
-          var searchPromise = self.search(artist + ' ' + album, config);
-          window._amAlbumPending[albumKey] = searchPromise;
-          // A search that fails (iTunes refusing, a timeout) must leave the
-          // pending map too: left there, every later track on the album would
-          // await the same rejected search for the rest of the session.
-          try {
-            var albumResults = await searchPromise;
-          } finally {
-            delete window._amAlbumPending[albumKey];
-          }
-          window._amAlbumCache[albumKey] = albumResults;
-          setTimeout(function () {
-            delete window._amAlbumCache[albumKey];
-          }, 60000);
-        }
-        var match = matchFromResults(albumResults);
-        if (match) {
-          return match;
-        }
-      }
+      if (holdsTrack(albumResults)) return albumResults;
     }
-    var query = artist + ' ' + track;
-    var results = await this.search(query, config);
-    if (results.length === 0) return null;
-    var match = matchFromResults(results) || firstWhere(results, matches);
-    return match || results[0];
+    // The title search's order is about this track, so it goes first.
+    var results = await this.search(artist + ' ' + track, config);
+    var seen = {};
+    results.forEach(function (r) {
+      seen[r.id] = true;
+    });
+    return results.concat(
+      albumResults.filter(function (r) {
+        return !seen[r.id];
+      }),
+    );
   },
   lookupUrl: async function (url, config) {
     try {
@@ -561,7 +559,6 @@ module.exports = {
       id: track.id,
       appleMusicId: track.appleMusicId,
       hasUrl: !!track.appleMusicUrl,
-      hasPreview: !!track.previewUrl,
     });
     var nativePlaySucceeded = false;
     if (window.electron && window.electron.musicKit && track.appleMusicId) {
@@ -644,7 +641,7 @@ module.exports = {
             }
           } else if (status.configured && !status.authorized) {
             console.log(
-              '[AppleMusic] MusicKit JS not authorized; skipping popup on non-macOS (use Settings → Apple Music → Connect to sign in via the auth window). Falling back to 30s preview.',
+              '[AppleMusic] MusicKit JS not authorized; skipping popup on non-macOS (sign in from Apple Music’s settings). Answering false so the next source plays.',
             );
           }
           if (status.configured && status.authorized) {
@@ -661,27 +658,10 @@ module.exports = {
         }
       }
     }
-    if (track.previewUrl) {
-      console.log('[AppleMusic] Trying 30-second preview in-app playback');
-      try {
-        if (!window._appleMusicPreviewAudio) {
-          window._appleMusicPreviewAudio = new Audio();
-          window._appleMusicPreviewAudio.addEventListener('ended', function () {
-            console.log('[AppleMusic] Preview ended');
-            if (window.dispatchEvent) {
-              window.dispatchEvent(new CustomEvent('applemusic-preview-ended'));
-            }
-          });
-        }
-        window._appleMusicPreviewAudio.src = track.previewUrl;
-        window._appleMusicPreviewAudio.volume = 1.0;
-        await window._appleMusicPreviewAudio.play();
-        console.log('[AppleMusic] Playing 30-second preview in-app');
-        return true;
-      } catch (audioError) {
-        console.log('[AppleMusic] Preview playback failed:', audioError);
-      }
-    }
+    // No preview fallback (2026-12): it played the track's 30 seconds and
+    // answered true, so the app counted a preview as the track and never
+    // tried another service. A play that can't be the whole track fails, and
+    // the engine plays the next source.
     console.log('[AppleMusic] All playback methods failed, returning false to try next source');
     return false;
   },

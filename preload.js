@@ -54,6 +54,23 @@ contextBridge.exposeInMainWorld('electron', {
     clear: () => ipcRenderer.invoke('store-clear'),
   },
 
+  // Encrypted .pcbackup export, restore, and single-playlist restore (#1746).
+  backup: {
+    chooseSavePath: () => ipcRenderer.invoke('backup:choose-save-path'),
+    chooseOpenPath: () => ipcRenderer.invoke('backup:choose-open-path'),
+    export: (filePath, passphrase) => ipcRenderer.invoke('backup:export', filePath, passphrase),
+    inspect: (filePath, passphrase) => ipcRenderer.invoke('backup:inspect', filePath, passphrase),
+    listPlaylists: (filePath, passphrase) => ipcRenderer.invoke('backup:list-playlists', filePath, passphrase),
+    restore: (filePath, passphrase) => ipcRenderer.invoke('backup:restore', filePath, passphrase),
+    restorePlaylist: (filePath, passphrase, playlistId) => ipcRenderer.invoke('backup:restore-playlist', filePath, passphrase, playlistId),
+    restart: () => ipcRenderer.invoke('backup:restart'),
+    onProgress: (callback) => {
+      const handler = (_event, progress) => callback(progress);
+      ipcRenderer.on('backup:progress', handler);
+      return () => ipcRenderer.removeListener('backup:progress', handler);
+    },
+  },
+
   // N-way reconcile (parachord#911) — dormant; gated by the nway_shadow_enabled
   // / nway_propagate store flags (both default OFF). shadowRun() manually
   // triggers one reconcile cycle for validation (shadow = compute + log only).
@@ -210,7 +227,7 @@ contextBridge.exposeInMainWorld('electron', {
   mpris: {
     updateTrack: (track) => ipcRenderer.invoke('mpris:update-track', track),
     updatePlaybackState: (state) => ipcRenderer.invoke('mpris:update-playback-state', state),
-    updatePosition: (positionSeconds) => ipcRenderer.invoke('mpris:update-position', positionSeconds),
+    updatePosition: (positionSeconds, options) => ipcRenderer.invoke('mpris:update-position', positionSeconds, options),
     updateShuffle: (shuffle) => ipcRenderer.invoke('mpris:update-shuffle', shuffle),
     updateLoop: (loop) => ipcRenderer.invoke('mpris:update-loop', loop),
     onControl: (callback) => {
@@ -232,6 +249,22 @@ contextBridge.exposeInMainWorld('electron', {
     updatePlaybackState: (status) => ipcRenderer.invoke('discordrpc:update-playback-state', status),
     updatePosition: (positionSeconds) => ipcRenderer.invoke('discordrpc:update-position', positionSeconds),
     clear: () => ipcRenderer.invoke('discordrpc:clear')
+  },
+
+  // System tray (Linux only). Main owns the tray icon and close_to_tray key.
+  tray: {
+    getSettings: () => ipcRenderer.invoke('tray:get-settings'),
+    setCloseToTray: (enabled) => ipcRenderer.invoke('tray:set-close-to-tray', enabled),
+    onWindowHidden: (callback) => {
+      const handler = () => callback();
+      ipcRenderer.on('tray:window-hidden', handler);
+      return () => ipcRenderer.removeListener('tray:window-hidden', handler);
+    },
+    onStatusChanged: (callback) => {
+      const handler = (event, status) => callback(status);
+      ipcRenderer.on('tray:status-changed', handler);
+      return () => ipcRenderer.removeListener('tray:status-changed', handler);
+    }
   },
 
   // Local server port (parachord#958): Spotify/SoundCloud sign-in callbacks
@@ -513,9 +546,10 @@ contextBridge.exposeInMainWorld('electron', {
   // a track whose remote-remove failed silently (or for AM, was never
   // attempted). Keyed by (providerId, externalId).
   tombstones: {
-    addBatch: (entries) => ipcRenderer.invoke('sync:tombstones:add-batch', entries),
-    clearBatch: (entries) => ipcRenderer.invoke('sync:tombstones:clear-batch', entries),
-    list: () => ipcRenderer.invoke('sync:tombstones:list')
+    // kind: 'tracks' (default), 'albums' or 'artists' (#1815)
+    addBatch: (entries, kind) => ipcRenderer.invoke('sync:tombstones:add-batch', entries, kind),
+    clearBatch: (entries, kind) => ipcRenderer.invoke('sync:tombstones:clear-batch', entries, kind),
+    list: (kind) => ipcRenderer.invoke('sync:tombstones:list', kind)
   },
 
   // Bandcamp's hidden embed, driven from main (main-process/ipc/bandcamp-embed.js)
@@ -642,6 +676,10 @@ contextBridge.exposeInMainWorld('electron', {
     // renderer writes them to localStorage (where MusicKit JS reads them on
     // init) and reloads so the next boot starts already-authorized.
     openAuthWindow: () => ipcRenderer.invoke('applemusic:open-auth-window'),
+    // Clears Apple's sign-in (Apple's cookies and Apple Music's web origins,
+    // nothing else) from the shared session: Sign out, and a saved token
+    // Apple refused. main-process/apple-sign-in-reset.js.
+    clearSignIn: () => ipcRenderer.invoke('applemusic:clear-sign-in'),
     onAuthCookies: (callback) => {
       const handler = (event, cookies) => callback(cookies);
       ipcRenderer.on('applemusic:recv-cookies', handler);

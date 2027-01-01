@@ -9,6 +9,8 @@
 const { normalizeAlbumTitle, normalizeArtistName } = require('./album-catalog');
 const { timeAgo } = require('./time-ago');
 const { playlistChangedAt } = require('./playlists-sort');
+const { unfinishedContexts, pruneRecentContexts, contextKey } = require('./recent-contexts');
+const { contextPlaylistTarget, canReload } = require('./playlist-context');
 
 const DAY_MS = 86400000;
 const BADGE_WINDOW_MS = 7 * DAY_MS;
@@ -129,26 +131,106 @@ function playlistSubtitle(p, now) {
   return changed === null ? null : `Refreshed ${timeAgo(changed, now)}`;
 }
 
+// "12 of 40 played": how far into an unfinished context you got.
+const progressLine = (entry) => `${entry.played.length} of ${entry.total} played`;
+const sameTitle = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+
+// The playlist an unfinished playlist context names: the one "Playing from"
+// in the queue opens (contextPlaylistTarget: a saved playlist by id, else the
+// reference an unsaved one carries, when it can load again), else, for a
+// context with only a name, the saved playlist with that title. A context
+// keyed by its link never matches by title. Null when it's gone.
+const PLAYLIST_TYPES = new Set(['playlist', 'weekly-jam', 'weekly-exploration']);
+function playlistForEntry(playlists, entry) {
+  const list = Array.isArray(playlists) ? playlists : [];
+  const target = contextPlaylistTarget(entry.context, list);
+  if (target) {
+    if (list.includes(target)) return { playlist: target, saved: true };
+    return { playlist: { ...target, title: target.title || entry.context.name }, saved: false };
+  }
+  if (!entry.key.startsWith('playlist-name:')) return null;
+  const byTitle = list.find((p) => p && sameTitle(p.title, entry.context.name));
+  return byTitle ? { playlist: byTitle, saved: true } : null;
+}
+
 // Up to four tiles in the order playlist, loves, album, mix. Each kind takes
-// its first candidate that isn't playing or queued.
-function jumpBackInTiles({ playlists, loves, mixes, active, now = Date.now() } = {}) {
+// its first candidate that isn't playing or queued. The playlist, album and
+// mix tiles take the newest one you started and didn't finish first
+// (`recent`, lib/recent-contexts.js; #1768), with `resume` set so Play picks
+// up where you left off. The playlist tile falls back to the playlist you
+// last played (finished or not, in the last 14 days), never to one you
+// haven't played: a playlist that refreshes itself (a hosted feed) is not
+// something to jump back into. The album tile falls back to the album behind
+// your latest love, the mix tile to the first mix. A playlist you haven't
+// saved (Weekly Jams, a service's playlist) can be the playlist tile too,
+// marked `unsaved` and carrying the `context` its Play plays it under; one
+// that is one of Home's mixes is the mix tile's.
+function jumpBackInTiles({ playlists, loves, mixes, active, recent, now = Date.now() } = {}) {
   const tiles = [];
-  const playlist = freshestPlaylists(playlists, Infinity)
-    .find((p) => !isActiveContext({ kind: 'playlist', id: p.id, title: p.title }, active));
-  if (playlist) {
+  const unfinished = unfinishedContexts(recent, now);
+  const activeKeys = new Set([active && active.playing, active && active.queued]
+    .map((c) => contextKey(c)).filter(Boolean));
+  const firstOf = (entries, find) => {
+    for (const entry of entries) {
+      if (activeKeys.has(entry.key)) continue;
+      const found = find(entry);
+      if (found) return { entry, found };
+    }
+    return null;
+  };
+  const resumed = (find) => firstOf(unfinished, find);
+  // The mix an entry is, by key: a mix card and the same playlist's own page
+  // share one (contextKey), so either one's entry finds the mix.
+  const mixFor = (entry) => {
+    const byKey = (mixes || []).find((m) => m && m.url && contextKey(mixContext(m)) === entry.key);
+    if (byKey) return byKey;
+    return entry.context.type === 'mix' ? mixForContext(mixes, entry.context) : null;
+  };
+
+  const playlistOf = (entry) => {
+    if (!PLAYLIST_TYPES.has(entry.context.type) || mixFor(entry)) return null;
+    const found = playlistForEntry(playlists, entry);
+    if (!found) return null;
+    const p = found.playlist;
+    return isActiveContext({ kind: 'playlist', id: p.id, title: p.title }, active) ? null : found;
+  };
+  const startedPlaylist = resumed(playlistOf);
+  if (startedPlaylist) {
     tiles.push({
       kind: 'playlist',
-      item: playlist,
-      subtitle: changeBadge(playlist, now)
-        ? `Playlist · ${playlist.lastChangeAdded} new ${whenPhraseShort(playlist.tracksChangedAt, now)}`
-        : 'Playlist',
+      item: startedPlaylist.found.playlist,
+      subtitle: `Playlist · ${progressLine(startedPlaylist.entry)}`,
+      resume: startedPlaylist.entry,
+      ...(startedPlaylist.found.saved ? {} : { unsaved: true, context: startedPlaylist.entry.context }),
+    });
+  }
+  const lastPlaylist = startedPlaylist ? null : firstOf(pruneRecentContexts(recent, now), playlistOf);
+  if (lastPlaylist) {
+    tiles.push({
+      kind: 'playlist',
+      item: lastPlaylist.found.playlist,
+      subtitle: `Playlist · played ${timeAgo(lastPlaylist.entry.lastPlayedAt, now)}`,
+      ...(lastPlaylist.found.saved ? {} : { unsaved: true, context: lastPlaylist.entry.context }),
     });
   }
   const lovesList = loves || [];
   if (lovesList.length && !isActiveContext({ kind: 'loves' }, active)) {
     tiles.push({ kind: 'loves', item: lovesList, subtitle: 'Your recent loves' });
   }
-  const album = latestLoveAlbum(lovesList, active);
+  const startedAlbum = resumed((entry) => {
+    if (entry.context.type !== 'album') return null;
+    const { name, artist } = entry.context;
+    return name && !isActiveContext({ kind: 'album', album: name, artist }, active) ? { album: name, artist } : null;
+  });
+  if (startedAlbum) {
+    tiles.push({
+      kind: 'album',
+      item: startedAlbum.found,
+      subtitle: `Album · ${progressLine(startedAlbum.entry)}`,
+      resume: startedAlbum.entry,
+    });
+  }
+  const album = startedAlbum ? null : latestLoveAlbum(lovesList, active);
   if (album) {
     tiles.push({
       kind: 'album',
@@ -156,14 +238,21 @@ function jumpBackInTiles({ playlists, loves, mixes, active, now = Date.now() } =
       subtitle: `${album.trackTitle} · the album behind your latest love`,
     });
   }
-  const mix = (mixes || []).find((m) => !isActiveContext({ kind: 'mix', id: m.id, url: m.url }, active));
+  const startedMix = resumed((entry) => {
+    const m = mixFor(entry);
+    return m && !isActiveContext({ kind: 'mix', id: m.id, url: m.url }, active) ? m : null;
+  });
+  if (startedMix) {
+    tiles.push({
+      kind: 'mix',
+      item: startedMix.found,
+      subtitle: `Made from your listening · ${progressLine(startedMix.entry)}`,
+      resume: startedMix.entry,
+    });
+  }
+  const mix = startedMix ? null : (mixes || []).find((m) => !isActiveContext({ kind: 'mix', id: m.id, url: m.url }, active));
   if (mix) tiles.push({ kind: 'mix', item: mix, subtitle: 'Made from your listening' });
   return tiles.slice(0, 4);
-}
-
-function whenPhraseShort(at, now) {
-  const p = whenPhrase(at, now);
-  return p.startsWith('this ') ? 'today' : p;
 }
 
 // One provider's getHistoryMixes answer as Home's mix cards: playlists with
@@ -403,6 +492,16 @@ function mixesNeedingMosaic(mixes, tried) {
     && !(Array.isArray(m.mosaic) && m.mosaic.length > 0) && !(tried && tried.has(m.id)));
 }
 
+// The same for the playlist you haven't saved in Jump back in (#1806): it is
+// in no list of playlists, so nothing else builds its mosaic. `ref` is the
+// tile's reference (lib/playlist-context.js playlistRef); one with its own
+// cover, or with nothing to load its tracks from, needs none. Returns a list
+// of at most one, to join the mixes'.
+function unsavedNeedingMosaic(ref, tried) {
+  if (!canReload(ref) || ref.coverArt || (tried && tried.has(ref.id))) return [];
+  return [{ id: ref.id, name: ref.title, ref }];
+}
+
 // A mosaic lookup that fails is retried this long after, this many tries in
 // all (the first seconds after launch often have no network yet).
 const HOME_MIX_COVER_ATTEMPTS = 3;
@@ -438,5 +537,5 @@ module.exports = {
   normalizeHistoryMixes, flattenHistoryMixes, mixContext, mixForContext, historyMixCacheEntry, historyMixEntriesFor, sameHistoryMixEntries,
   exampleShufflePrompt, filterBySource, homeTopArtists, albumsNeedingArt,
   shouldLoadHomeRecommendations, shouldStampHomeRecommendationsLoad, HOME_RECOMMENDATIONS_THROTTLE_MS,
-  pluginColors, mixesNeedingMosaic, withMixMosaics, HOME_MIX_COVER_ATTEMPTS, HOME_MIX_COVER_RETRY_MS, lovesMosaicAlbums,
+  pluginColors, mixesNeedingMosaic, unsavedNeedingMosaic, withMixMosaics, HOME_MIX_COVER_ATTEMPTS, HOME_MIX_COVER_RETRY_MS, lovesMosaicAlbums,
 };

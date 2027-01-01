@@ -94,7 +94,7 @@ beforeEach(() => {
 describe('subsonic .axe structure', () => {
   test('manifest identifies the resolver', () => {
     expect(axe.manifest.id).toBe('subsonic');
-    expect(axe.manifest.version).toBe('0.6.0');
+    expect(axe.manifest.version).toBe('0.7.1');
   });
 
   test('declares streaming capabilities with userpass auth', () => {
@@ -108,6 +108,7 @@ describe('subsonic .axe structure', () => {
     // older mobile apps than the floors stay hidden from it.
     expect(axe.capabilities.mobile).toBe(true);
     expect(axe.capabilities.html5Stream).toBe(true);
+    expect(axe.capabilities.offline).toBe(true);
     expect(axe.manifest.minAppVersion).toEqual({ desktop: '0.9.15', android: '0.9.14', ios: '0.3.1' });
     expect(axe.settings.authType).toBe('userpass');
     expect(axe.settings.configurable.username.type).toBe('text');
@@ -174,6 +175,21 @@ describe('subsonic search', () => {
     expect(params.get('t')).toBe(crypto.createHash('md5').update('sekret' + salt).digest('hex'));
     // plaintext password must not appear anywhere in the URL
     expect(calls[0]).not.toContain('sekret');
+  });
+
+  test('"Send the password itself": p = enc:<hex of its UTF-8 bytes>, no token or salt', async () => {
+    expect(axe.settings.switches.sendPassword.default).toBe(false);
+    const resolver = instantiate(axe);
+    const calls = mockFetch(() => okResponse([SONG]));
+    await resolver.search('pyramid song', { ...CONFIG, password: 'sékret', sendPassword: true });
+    const params = new URL(calls[0]).searchParams;
+
+    expect(params.get('u')).toBe('alice');
+    expect(params.get('v')).toBe('1.16.1');
+    expect(params.get('c')).toBe('parachord');
+    expect(params.get('p')).toBe('enc:' + Buffer.from('sékret', 'utf8').toString('hex'));
+    expect(params.get('t')).toBeNull();
+    expect(params.get('s')).toBeNull();
   });
 
   test('isrc: validated and upper-cased; empty arrays dropped', async () => {
@@ -438,6 +454,16 @@ describe('subsonic getStreamUrl', () => {
     const s1 = new URL(url1).searchParams.get('s');
     const s2 = new URL(url2).searchParams.get('s');
     expect(s1).not.toBe(s2);
+  });
+
+  test('"Send the password itself" reaches the stream URL', async () => {
+    const resolver = instantiate(axe);
+    const url = await resolver.getStreamUrl({ subsonicId: SONG.id }, { ...CONFIG, sendPassword: true });
+    const params = new URL(url).searchParams;
+    expect(url).toContain('/rest/stream.view');
+    expect(params.get('p')).toBe('enc:' + Buffer.from('sekret', 'utf8').toString('hex'));
+    expect(params.get('t')).toBeNull();
+    expect(params.get('s')).toBeNull();
   });
 
   test('incomplete config returns null and ignores a baked URL', async () => {

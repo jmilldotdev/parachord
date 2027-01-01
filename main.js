@@ -19,7 +19,7 @@ console.log('DISCORD_CLIENT_ID:', process.env.DISCORD_CLIENT_ID ? '✅ .env (ove
 console.log('=========================');
 
 
-const { app, BrowserWindow, ipcMain, globalShortcut, shell, protocol, Menu, nativeTheme, session, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, globalShortcut, shell, protocol, Menu, Tray, nativeImage, nativeTheme, session, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { createLocalAudioHandler } = require('./local-files/audio-protocol');
@@ -145,6 +145,14 @@ if (autoUpdater) {
 // compact: nobody reads a 9 MB cache by hand, and the tabs cost write time.
 const { createSplitStore } = require('./main-process/split-store');
 const { registerUiZoom, normalizeZoom, minSizeFor, STORE_KEY: UI_ZOOM_KEY } = require('./main-process/ui-zoom');
+const {
+  createTrayController,
+  createTrayLifecycle,
+  revealWindow,
+  CLOSE_TO_TRAY_STORE_KEY,
+  TRAY_ICON_RELATIVE_PATH,
+} = require('./main-process/tray');
+const { registerTrayIpc } = require('./main-process/ipc/tray');
 const splitStoreDir = path.join(app.getPath('userData'), 'store');
 const store = createSplitStore({
   main: new Store(),
@@ -1224,10 +1232,21 @@ function createWindow() {
   };
   mainWindow.on('resize', scheduleBoundsSave);
   mainWindow.on('move', scheduleBoundsSave);
-  mainWindow.on('close', () => {
+  mainWindow.on('close', (event) => {
     if (boundsSaveTimer) { clearTimeout(boundsSaveTimer); boundsSaveTimer = null; }
     persistWindowBounds();
+    trayLifecycle.handleWindowClose(event, mainWindow);
   });
+
+  mainWindow.on('show', () => { if (trayController) trayController.syncWindowVisibility(); });
+  mainWindow.on('hide', () => {
+    if (trayController) {
+      trayController.syncWindowVisibility();
+      safeSendToRenderer('tray:window-hidden');
+    }
+  });
+  mainWindow.on('minimize', () => { if (trayController) trayController.syncWindowVisibility(); });
+  mainWindow.on('restore', () => { if (trayController) trayController.syncWindowVisibility(); });
 
   mainWindow.on('closed', () => {
     amazonWebSession.setHost(null);
@@ -1354,8 +1373,7 @@ function startAuthServer() {
 
     // Focus the window and send to renderer
     if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+      revealWindow(mainWindow);
       safeSendToRenderer('protocol-url', url);
       res.json({ success: true, url });
     } else {
@@ -1735,8 +1753,7 @@ async function handleEmbedMessage(ws, message) {
       // Import a playlist from embed/button data
       if (mainWindow && payload) {
         // Bring window to front so the user sees the confirmation dialog
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.focus();
+        revealWindow(mainWindow);
 
         if (payload.xspfUrl) {
           // XSPF URL — let the renderer fetch and parse it
@@ -1952,8 +1969,7 @@ function handleProtocolUrl(url) {
   console.log('[Protocol] Received URL:', redactSecrets(url));
   if (mainWindow) {
     // Focus the window
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+    revealWindow(mainWindow);
     // Send to renderer
     safeSendToRenderer('protocol-url', url);
   } else {
@@ -1981,10 +1997,9 @@ if (!gotTheLock) {
     if (url) {
       handleProtocolUrl(url);
     }
-    // Focus the window
+    // Focus the window (also unhides from Linux tray)
     if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+      revealWindow(mainWindow);
     }
   });
 }
@@ -2482,6 +2497,34 @@ app.whenReady().then(async () => {
     }
   }
 
+  // Linux system tray — always visible on Linux (restricted to Linux for now).
+  // Left-click toggles the main window; right-click exposes playback controls
+  // (Play/Pause, Next, Previous), Show/Hide, and Quit. Uses the same
+  // mpris-control channel as MPRIS so tray clicks hit the renderer's
+  // idempotent, deduped transport handler regardless of media-key-handling.
+  if (process.platform === 'linux') {
+    trayController = createTrayController({
+      platform: process.platform,
+      Tray,
+      Menu,
+      nativeImage,
+      iconPath: path.join(__dirname, TRAY_ICON_RELATIVE_PATH),
+      getWindow: () => mainWindow,
+      onControl: (event) => {
+        safeSendToRenderer('mpris-control', event);
+      },
+      onQuit: () => {
+        app.quit();
+      },
+      onCreateWindow: () => {
+        if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      },
+      onActiveChange: (active) => {
+        safeSendToRenderer('tray:status-changed', { active });
+      },
+    });
+  }
+
   // Discord Rich Presence — only start connecting when the user has opted in,
   // so a disabled feature costs no socket attempt and no reconnect timer.
   hydrateDiscordPresence(store);
@@ -2530,24 +2573,22 @@ const pauseSpotifyPlayback = async () => {
   else if (outcome !== 'no-token') console.log(`⚠️ Spotify pause on quit: ${outcome}`);
 };
 
-let isQuitting = false;
+const trayLifecycle = createTrayLifecycle({
+  platform: process.platform,
+  getCloseToTray: () => Boolean(store.get(CLOSE_TO_TRAY_STORE_KEY)),
+  getTrayController: () => trayController,
+  pauseSpotifyPlayback: () => pauseSpotifyPlayback(),
+  relaunch: () => app.relaunch(),
+  exit: (code) => app.exit(code),
+  getAutoUpdater: () => autoUpdater,
+});
 
 app.on('before-quit', async (event) => {
-  // Prevent multiple quit attempts and ensure we wait for cleanup
-  if (isQuitting) return;
-
-  // Prevent default quit to allow async cleanup
-  event.preventDefault();
-  isQuitting = true;
-
-  // Pause Spotify before quitting
-  await pauseSpotifyPlayback();
-
-  // Now actually quit
-  app.exit(0);
+  await trayLifecycle.handleBeforeQuit(event);
 });
 
 app.on('window-all-closed', async () => {
+  trayLifecycle.handleWindowAllClosed();
   globalShortcut.unregisterAll();
   if (authServer) {
     authServer.close();
@@ -2580,6 +2621,10 @@ let mediaKeysRegistered = true; // Track current state
 // MPRIS (Linux D-Bus media-key + DE widget integration, parachord#848).
 // Null on non-Linux or when init failed; methods are gated at call sites.
 let mprisPlayer = null;
+
+// Linux system tray controller (main-process/tray.js). Null on non-Linux or
+// when Tray creation failed; methods are gated at call sites.
+let trayController = null;
 
 // Now-playing mirror for embedded web players (Amazon's hidden views) — the
 // embedded view's session is the app's ACTIVE session during its playback,
@@ -2651,14 +2696,16 @@ ipcMain.handle('media-keys-update-playback-source', (event, source) => {
 // has media-key-handling set to 'never').
 ipcMain.handle('mpris:update-track', (event, track) => {
   if (mprisPlayer) mprisPlayer.updateTrack(track);
+  if (trayController) trayController.updateTrack(track);
 });
 
 ipcMain.handle('mpris:update-playback-state', (event, state) => {
   if (mprisPlayer) mprisPlayer.updatePlaybackState(state);
+  if (trayController) trayController.updatePlaybackState(state);
 });
 
-ipcMain.handle('mpris:update-position', (event, positionSeconds) => {
-  if (mprisPlayer) mprisPlayer.updatePosition(positionSeconds);
+ipcMain.handle('mpris:update-position', (event, positionSeconds, options) => {
+  if (mprisPlayer) mprisPlayer.updatePosition(positionSeconds, options);
 });
 
 ipcMain.handle('mpris:update-shuffle', (event, shuffle) => {
@@ -2683,9 +2730,25 @@ ipcMain.handle('crypto-md5', (event, input) => {
   return crypto.createHash('md5').update(input).digest('hex');
 });
 
-// Fallback API keys for services that support shared app credentials
-const FALLBACK_LASTFM_API_KEY = '3b09ef20686c217dbd8e2e8e5da1ec7a';
-const FALLBACK_LASTFM_API_SECRET = '37d8a3d50b2aa55124df13256b7ec929';
+// The app's built-in Last.fm key and secret: a developer's .env, else the
+// lastfm.json the release build writes from GitHub secrets (bundled as keys/).
+// Never in the source: the repository is public (main-process/lastfm-credentials.js).
+// `legacy` is the previous built-in pair after a rotation, kept only so the
+// Last.fm sessions made with it keep signing.
+const { loadLastfmCredentials, LASTFM_CREDENTIALS_FILE } = require('./main-process/lastfm-credentials');
+const LASTFM_CREDENTIALS = loadLastfmCredentials({
+  env: process.env,
+  paths: [
+    path.join(__dirname, 'resources', 'keys', LASTFM_CREDENTIALS_FILE),
+    path.join(process.resourcesPath || __dirname, 'keys', LASTFM_CREDENTIALS_FILE),
+  ],
+  readFile: (p) => fs.readFileSync(p, 'utf8'),
+});
+if (LASTFM_CREDENTIALS.current) {
+  console.log(`Last.fm: built-in key from ${LASTFM_CREDENTIALS.current.source === 'environment' ? '.env' : 'the build'}${LASTFM_CREDENTIALS.legacy ? ' (and the previous key, for older sessions)' : ''}`);
+} else {
+  console.warn('Last.fm: this build has no built-in key, so Last.fm needs a key of your own (the Last.fm plug-in\'s Advanced settings)');
+}
 // Spotify requires BYOK (Bring Your Own Key) — each user must register their own app
 // at developer.spotify.com/dashboard due to Spotify's 5-user dev mode limit
 // SoundCloud fallback credentials - app's registered OAuth client
@@ -3136,9 +3199,14 @@ function getSoundCloudCredentials() {
 // The secret supports a fallback to LASTFM_SHARED_SECRET for compatibility with different env var naming.
 // Falls back to app's default API keys if user hasn't configured their own.
 ipcMain.handle('get-scrobbler-config', () => {
+  const current = LASTFM_CREDENTIALS.current;
+  const legacy = LASTFM_CREDENTIALS.legacy;
   return {
-    lastfmApiKey: process.env.LASTFM_API_KEY || FALLBACK_LASTFM_API_KEY,
-    lastfmApiSecret: process.env.LASTFM_API_SECRET || process.env.LASTFM_SHARED_SECRET || FALLBACK_LASTFM_API_SECRET
+    lastfmApiKey: current ? current.apiKey : null,
+    lastfmApiSecret: current ? current.apiSecret : null,
+    // The previous built-in pair, for sessions made with it (lib/lastfm-key.js).
+    lastfmLegacyApiKey: legacy ? legacy.apiKey : null,
+    lastfmLegacyApiSecret: legacy ? legacy.apiSecret : null
   };
 });
 
@@ -3170,10 +3238,7 @@ ipcMain.handle('updater-download', async () => {
 });
 
 ipcMain.handle('updater-install', () => {
-  if (!autoUpdater) {
-    return;
-  }
-  autoUpdater.quitAndInstall(false, true);
+  trayLifecycle.handleUpdaterInstall();
 });
 
 ipcMain.handle('updater-get-version', () => {
@@ -3216,8 +3281,45 @@ nativeTheme.on('updated', () => {
 
 // IPC handlers for storage — the key allowlist + the store-* handlers live in
 // main-process/ipc/store.js (dependency-injected, unit-tested there).
+// Pauses store, collection, playlist, and sync writes from the moment a full
+// backup restore starts until the app relaunches (#1746).
+let backupRestoreWritesPaused = false;
+const isRestoreWritesPaused = () => backupRestoreWritesPaused;
+const setRestoreWritesPaused = (paused) => {
+  backupRestoreWritesPaused = Boolean(paused);
+};
+
 const { registerStoreIpc } = require('./main-process/ipc/store');
-registerStoreIpc({ ipcMain, store, app, getPluginsCacheDir });
+registerStoreIpc({ ipcMain, store, app, getPluginsCacheDir, isWritesPaused: isRestoreWritesPaused });
+
+// Encrypted .pcbackup export, full restore, and single-playlist restore (#1746).
+const { createBackupService } = require('./main-process/backup-service');
+const { registerBackupIpc } = require('./main-process/ipc/backup');
+const backupService = createBackupService({
+  store,
+  collectionPath: path.join(app.getPath('userData'), 'collection.json'),
+  pluginsDir: getPluginsCacheDir(),
+  appVersion: app.getVersion(),
+});
+registerBackupIpc({
+  ipcMain,
+  dialog,
+  getMainWindow: () => mainWindow,
+  store,
+  backupService,
+  setWritesPaused: setRestoreWritesPaused,
+  relaunchApp: () => {
+    trayLifecycle.handleRelaunch();
+  },
+});
+
+// System tray settings (Linux only): main-process/ipc/tray.js.
+registerTrayIpc({
+  ipcMain,
+  store,
+  platform: process.platform,
+  getTrayController: () => trayController,
+});
 
 // Local server port setting (parachord#958): main-process/ipc/auth-server.js.
 const { registerAuthServerIpc } = require('./main-process/ipc/auth-server');
@@ -3394,8 +3496,8 @@ ipcMain.handle('announcements:record-event', async (_event, payload) => {
 // Uses fallback values for services that support shared app credentials
 const ALLOWED_CONFIG_KEYS = ['LASTFM_API_KEY', 'LASTFM_API_SECRET', 'MUSICKIT_DEVELOPER_TOKEN'];
 const CONFIG_FALLBACKS = {
-  'LASTFM_API_KEY': FALLBACK_LASTFM_API_KEY,
-  'LASTFM_API_SECRET': FALLBACK_LASTFM_API_SECRET
+  'LASTFM_API_KEY': LASTFM_CREDENTIALS.current ? LASTFM_CREDENTIALS.current.apiKey : null,
+  'LASTFM_API_SECRET': LASTFM_CREDENTIALS.current ? LASTFM_CREDENTIALS.current.apiSecret : null
 };
 ipcMain.handle('config-get', async (event, key) => {
   if (ALLOWED_CONFIG_KEYS.includes(key)) {
@@ -4714,7 +4816,10 @@ ipcMain.handle('show-track-context-menu', async (event, data) => {
             safeSendToRenderer('track-context-menu-action', {
               action: 'remove-from-collection',
               type: 'track',
-              track: data.track
+              track: data.track,
+              // Collection's own rows remove that row; anywhere else, every
+              // saved copy of the song (#1240).
+              oneRow: data.oneRow === true
             });
           }
         });
@@ -5280,6 +5385,7 @@ ipcMain.handle('playlists-import', async () => {
 const { keepDroppedLinks } = require('./sync-engine/playlist-save-guard');
 
 ipcMain.handle('playlists-save', async (event, playlistData) => {
+  if (isRestoreWritesPaused()) return { success: false, error: 'restore_in_progress' };
   console.log('=== Save Playlist to electron-store ===');
   console.log('  Playlist ID:', playlistData?.id);
 
@@ -5310,6 +5416,7 @@ ipcMain.handle('playlists-save', async (event, playlistData) => {
 });
 
 ipcMain.handle('playlists-delete', async (event, playlistId) => {
+  if (isRestoreWritesPaused()) return { success: false, error: 'restore_in_progress' };
   console.log('=== Delete Playlist from electron-store ===');
   console.log('  Playlist ID:', playlistId);
 
@@ -5347,6 +5454,7 @@ ipcMain.handle('playlists-delete', async (event, playlistId) => {
 });
 
 ipcMain.handle('playlists-suppress-sync', async (event, providerId, externalId) => {
+  if (isRestoreWritesPaused()) return { success: false, error: 'restore_in_progress' };
   console.log(`=== Suppress Sync: ${providerId}/${externalId} ===`);
   try {
     const suppressed = store.get('suppressed_sync_playlists') || {};
@@ -5371,7 +5479,7 @@ ipcMain.handle('playlists-suppress-sync', async (event, providerId, externalId) 
 // main-process/sync-links.js; everything below consumes this instance)
 // ---------------------------------------------------------
 const { createSyncLinks } = require('./main-process/sync-links');
-const syncLinks = createSyncLinks({ store });
+const syncLinks = createSyncLinks({ store, isWritesPaused: isRestoreWritesPaused });
 const { getSyncLinks, setSyncLink, removeSyncLink, migrateSyncLinksFromPlaylists } = syncLinks;
 syncLinks.registerSyncLinksIpc({ ipcMain });
 
@@ -5750,6 +5858,7 @@ function nwayMirrorsOf(playlist) {
 }
 
 async function runNwayShadowReconcile(options = {}) {
+  if (isRestoreWritesPaused()) return { skipped: 'restore-in-progress' };
   // `force` bypasses the nway_shadow_enabled dev gate (the migration preview runs
   // a reconcile on demand without requiring the dev flag); `forceDryRun` pins it
   // to compute-only regardless of nway_propagate (the preview NEVER writes).
@@ -5834,18 +5943,30 @@ async function runNwayShadowReconcile(options = {}) {
     if (Object.keys(mirrorsOf(localId)).some((pid) => boundProviders[pid])) runnableStates[localId] = states[localId];
   }
 
+  if (isRestoreWritesPaused()) return { skipped: 'restore-in-progress' };
+
   // Store abstraction for the effects (these fire only when !dryRun).
   const storeAbstraction = {
     getPlaylist: (id) => playlistById.get(id) || null,
     savePlaylist: (p) => {
+      if (isRestoreWritesPaused()) return;
       playlistById.set(p.id, p);
       const arr = store.get('local_playlists') || [];
       const idx = arr.findIndex((x) => x.id === p.id);
       if (idx >= 0) { arr[idx] = p; store.set('local_playlists', arr); }
     },
     getState: (id) => getSyncStates()[id] || null,
-    saveState: (id, s) => { const all = getSyncStates(); all[id] = s; store.set('sync_playlist_state', all); },
-    removeSyncLink: (id, pid) => { removeSyncLink(id, pid); removePlaylistSyncState(id, pid); },
+    saveState: (id, s) => {
+      if (isRestoreWritesPaused()) return;
+      const all = getSyncStates();
+      all[id] = s;
+      store.set('sync_playlist_state', all);
+    },
+    removeSyncLink: (id, pid) => {
+      if (isRestoreWritesPaused()) return;
+      removeSyncLink(id, pid);
+      removePlaylistSyncState(id, pid);
+    },
   };
   const cache = createHydrationCache(store.get('nway_hydration_cache') || undefined);
 
@@ -5871,7 +5992,7 @@ async function runNwayShadowReconcile(options = {}) {
 
   // Persist the negative cache only after a real (non-dry) cycle — shadow
   // doesn't mutate it (A5.5 + the coordinator are gated off in dryRun).
-  if (!dryRun) {
+  if (!dryRun && !isRestoreWritesPaused()) {
     try { store.set('nway_hydration_cache', Object.fromEntries(cache.entries())); } catch {}
   }
   console.log(`[nway-shadow] cycle done (dryRun=${dryRun}): ${out.results.length} planned across ${out.cycles}, ${out.errors.length} error(s)`);
@@ -5909,6 +6030,7 @@ ipcMain.handle('nway:preview', async () => {
 // overlapping cycles.
 let _nwayDriveInFlight = false;
 async function runNwayArmedDrive(reason) {
+  if (isRestoreWritesPaused()) return { skipped: 'restore-in-progress' };
   if (getSyncEngineMode() !== 'new') return { skipped: 'not-armed' };
   if (_nwayDriveInFlight) return { skipped: 'in-flight' };
   _nwayDriveInFlight = true;
@@ -6476,7 +6598,8 @@ function bootstrapNwayPlaylistState() {
 }
 bootstrapNwayPlaylistState();
 
-// Prune expired track tombstones at app start (parachord#864). One-shot
+// Prune expired tombstones at app start (tracks parachord#864, albums and
+// artists #1815). One-shot
 // per launch; entries older than TOMBSTONE_TTL_MS (365 days) are
 // dropped. Tombstones get re-armed every time the sync filter sees the
 // remote still has the track, so this only catches "user removed,
@@ -6488,7 +6611,7 @@ bootstrapNwayPlaylistState();
 // 'Tombstones' before initialization" and nothing was ever pruned.
 const Tombstones = require('./sync-engine/tombstones');
 try {
-  const pruned = Tombstones.pruneExpired(store);
+  const pruned = Tombstones.pruneAllExpired(store);
   if (pruned > 0) console.log(`[Tombstones] Pruned ${pruned} expired entries at startup`);
 } catch (err) {
   console.warn('[Tombstones] Prune failed (non-fatal):', err.message);
@@ -6750,25 +6873,16 @@ registerLocalFilesIpc({
 // save sees empty data — track scrobbling, background resolution, etc.
 // all operate on the empty state until the next sync rewrites it.
 //
-// Standard tmp+rename pattern: write to a sibling `.tmp`, then rename
-// it over the canonical path. rename(2) is atomic on POSIX when source
-// and destination are on the same filesystem (always true here — both
-// live in userData/). On Windows, Node's fs.rename uses MoveFileEx with
-// MOVEFILE_REPLACE_EXISTING which provides equivalent "either old or
-// new, never partial" semantics for the visible file. A leftover `.tmp`
-// from a crashed mid-write is harmless — the next save overwrites it
-// before the rename, so partial `.tmp` files self-heal.
-//
-// All three collection.json writes in main.js route through here:
-//   - collection:save IPC handler (with .bak rotation upstream)
-//   - finalizeCancelled inside sync:start
-//   - the end-of-sync save inside sync:start
-async function writeCollectionAtomic(collectionPath, collection) {
-  const fsPromises = require('fs').promises;
-  const tmpPath = `${collectionPath}.tmp`;
-  await fsPromises.writeFile(tmpPath, JSON.stringify(collection), 'utf8');
-  await fsPromises.rename(tmpPath, collectionPath);
-}
+// main-process/collection-file.js writes it (tmp + rename) and runs every
+// write one at a time (#1814). All collection.json writes in main.js go
+// through it:
+//   - collection:save IPC handler (saveCollectionWithBackups: .bak rotation
+//     and the write as one queued step)
+//   - finalizeCancelled and the end-of-sync save inside sync:start
+//     (updateCollectionFile: the sync's changes applied to the file as it is
+//     then, #1816)
+//   - the id migration below
+const { writeCollectionAtomic, saveCollectionWithBackups, updateCollectionFile } = require('./main-process/collection-file');
 
 // The collection id migration (#1401). Collection ids used to drop every
 // non-Latin character, so all-Cyrillic or all-CJK names collapsed (a second
@@ -6836,32 +6950,13 @@ ipcMain.handle('collection:load', async () => {
 });
 
 ipcMain.handle('collection:save', async (event, collection) => {
+  if (isRestoreWritesPaused()) return { success: false, error: 'restore_in_progress' };
   console.log('=== Save Collection ===');
-  const fsPromises = require('fs').promises;
-
   try {
     const collectionPath = path.join(app.getPath('userData'), 'collection.json');
-
-    // Backup-before-write so a wipe / corrupt save doesn't take the user's
-    // data with no recovery path. Issue #758. Three-deep rotation:
-    //   collection.json.bak    (last good)
-    //   collection.json.bak.1  (one save ago)
-    //   collection.json.bak.2  (two saves ago)
-    // Cheap insurance — the file is small JSON.
-    try {
-      const stat = await fsPromises.stat(collectionPath).catch(() => null);
-      if (stat && stat.size > 0) {
-        // rotate .bak.1 → .bak.2, .bak → .bak.1, current → .bak
-        await fsPromises.rename(`${collectionPath}.bak.1`, `${collectionPath}.bak.2`).catch(() => {});
-        await fsPromises.rename(`${collectionPath}.bak`, `${collectionPath}.bak.1`).catch(() => {});
-        await fsPromises.copyFile(collectionPath, `${collectionPath}.bak`);
-      }
-    } catch (backupErr) {
-      // Don't fail the save just because the backup rotation hit a snag.
-      console.warn('  ⚠️ Backup rotation failed (non-fatal):', backupErr.message);
-    }
-
-    await writeCollectionAtomic(collectionPath, collection);
+    // Backup-before-write (#758, three deep) and the write, queued behind any
+    // write still running (main-process/collection-file.js).
+    await saveCollectionWithBackups(collectionPath, collection);
     console.log(`✅ Saved collection: ${collection.tracks?.length || 0} tracks, ${collection.albums?.length || 0} albums, ${collection.artists?.length || 0} artists`);
     return { success: true };
   } catch (error) {
@@ -6881,6 +6976,7 @@ ipcMain.handle('sync-settings:load', async () => {
 });
 
 ipcMain.handle('sync-settings:save', async (event, settings) => {
+  if (isRestoreWritesPaused()) return { success: false, error: 'restore_in_progress' };
   try {
     store.set('resolver_sync_settings', settings);
     return { success: true };
@@ -6901,6 +6997,7 @@ ipcMain.handle('sync-settings:get-provider', async (event, providerId) => {
 });
 
 ipcMain.handle('sync-settings:set-provider', async (event, providerId, providerSettings) => {
+  if (isRestoreWritesPaused()) return { success: false, error: 'restore_in_progress' };
   try {
     const settings = store.get('resolver_sync_settings') || {};
     settings[providerId] = providerSettings;
@@ -6955,11 +7052,12 @@ registerSyncStartIpc({
     }
     return generatedMusicKitToken;
   },
-  writeCollectionAtomic,
+  updateCollectionFile,
   getSyncLinks,
   setSyncLink,
   legacyPlaylistSyncEnabled,
   getChannelOverride,
+  isWritesPaused: isRestoreWritesPaused,
 });
 
 // Remaining sync IPC (playlists + library writes) — the handlers live in
@@ -6986,6 +7084,7 @@ registerSyncPlaylistsIpc({
   deleteRemotePlaylistBestEffort,
   achordion: { buildLocalPlaylistMirrorContext, pushPlaylistLinksToAchordion },
   syncLinks,
+  isWritesPaused: isRestoreWritesPaused,
 });
 
 // Create/link gateway + track resolution — the sync:create-playlist and
@@ -7028,6 +7127,7 @@ registerSyncCreateIpc({
   lbHydrationOpts,
   achordion: { buildLocalPlaylistMirrorContext, pushPlaylistLinksToAchordion },
   syncLinks,
+  isWritesPaused: isRestoreWritesPaused,
 });
 // ==============================================
 // MusicKit (Apple Music) Native Bridge Handlers
@@ -7078,12 +7178,30 @@ const APPLE_AUTH_COOKIE_NAMES = [
 
 let appleAuthWindow = null;
 
+const { clearAppleSignIn } = require('./main-process/apple-sign-in-reset');
+
+// Sign out (and a saved token Apple refused) clears Apple's sign-in from the
+// shared session too, or the next Sign in quietly takes the same account back.
+ipcMain.handle('applemusic:clear-sign-in', async () => {
+  const result = await clearAppleSignIn(session.defaultSession);
+  console.log(`[AppleMusic] Cleared the Apple sign-in (${result.cookies} cookies)`);
+  return { success: true };
+});
+
 ipcMain.handle('applemusic:open-auth-window', async () => {
   // Coalesce repeat clicks while a window is already open.
   if (appleAuthWindow && !appleAuthWindow.isDestroyed()) {
     appleAuthWindow.focus();
     return { success: true, alreadyOpen: true };
   }
+
+  // Start from a signed-out Apple: the window's sign-in check would otherwise
+  // take the last sign-in's cookie the moment it loads and close, so a token
+  // Apple no longer accepts could never be replaced (2026-12). Only Apple's
+  // cookies and Apple Music's own origins go; see
+  // main-process/apple-sign-in-reset.js.
+  const cleared = await clearAppleSignIn(session.defaultSession);
+  console.log(`[AppleMusic Auth] Cleared the previous Apple sign-in (${cleared.cookies} cookies)`);
 
   return new Promise((resolve) => {
     appleAuthWindow = new BrowserWindow({
@@ -7106,18 +7224,13 @@ ipcMain.handle('applemusic:open-auth-window', async () => {
       }
     });
 
-    // NOTE: We deliberately do NOT clearStorageData() on the auth window's
-    // session here. The auth window uses defaultSession (no partition), which
-    // is shared with the main window — clearing it would wipe Spotify
-    // cookies, other resolver state, etc. The trade-off is that a previously-
-    // signed-in user gets auto-completed by MusicKit's
-    // authorizationStatusDidChange listener firing immediately on the
-    // existing cookie state. Harmless: the harvest re-writes the same
-    // values to localStorage, the reload picks them up, end-state correct.
-    //
-    // If we ever need a true "fresh sign-in" flow (e.g. user-initiated
-    // sign-out), do a SCOPED cookie-clear targeting `.apple.com` /
-    // `.music.apple.com` rather than a blanket clearStorageData.
+    // The auth window uses defaultSession (no partition), shared with the
+    // main window, so a blanket clearStorageData() would wipe Spotify and
+    // every other service. The scoped clear above (Apple's cookies and Apple
+    // Music's origins only) runs instead. Without it, a previously signed-in
+    // user was auto-completed on the old cookie, which was not harmless: a
+    // dead token came straight back and the window closed before anyone
+    // could sign in again.
 
     // Apple rejects Electron's default UA. Safari UA makes sign-in render.
     appleAuthWindow.webContents.setUserAgent(APPLE_AUTH_USER_AGENT);
@@ -7420,6 +7533,7 @@ ipcMain.handle('ollama:check', async () => {
 
 // Stop MusicKit helper and system volume monitor on app quit
 app.on('will-quit', () => {
+  if (trayController) trayController.destroy();
   systemVolumeMonitor.stop();
   // Clear the Discord activity and close the socket so a presence does not
   // outlive the process that set it.

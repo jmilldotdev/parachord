@@ -47,6 +47,7 @@ const { slug } = require('../lib/track-slug');
 // A compilation's tracks under their own artists (lib/album-track-artist.js).
 const { playableAlbumTrack } = require('../lib/album-track-artist');
 const { releaseMenu, artistMenu } = require('../lib/item-menus');
+const { isMusicBrainzId } = require('../lib/album-catalog');
 const { formatCalendarDate } = require('../lib/calendar-date');
 const { generateArtistId } = require('../lib/collection-ids');
 const { parseBioMarkup } = require('../lib/bio-markup');
@@ -65,6 +66,7 @@ const ARTIST_PAGE_HANDLERS = [
   'getRelatedArtists',
   'getServiceColor',
   'handlePlay',
+  'playTrackCollection',
   'handlePlaylistDragEnd',
   'handleSearchInput',
   'loadArtistConcerts',
@@ -118,6 +120,7 @@ const ArtistPage = React.memo(function ArtistPage(props) {
     getServiceColor,
     handleArtistPageScroll,
     handlePlay,
+    playTrackCollection,
     handlePlaylistDragEnd,
     handleSearchInput,
     isCompactHeader,
@@ -214,7 +217,7 @@ const ArtistPage = React.memo(function ArtistPage(props) {
                     React.createElement(Button, { variant: 'icon', size: 'sm', tone: 'dark', className: isInCollection ? '!text-on-dark-star hover:!text-on-dark-star-hover' : '', style: { filter: 'var(--icon-shadow)' }, 'aria-label': isInCollection ? 'Remove from collection' : 'Add to collection', onClick: (e) => {
                         e.stopPropagation();
                         if (!isInCollection) {
-                          addArtistToCollection({ name: currentArtist.name, image: artistImage });
+                          addArtistToCollection({ name: currentArtist.name, mbid: currentArtist.mbid, image: artistImage });
                         } else {
                           removeArtistFromCollection({ name: currentArtist.name });
                         }
@@ -356,7 +359,7 @@ const ArtistPage = React.memo(function ArtistPage(props) {
                   React.createElement(Button, { variant: 'icon', size: 'sm', tone: 'dark', className: isInCollection ? '!text-on-dark-star hover:!text-on-dark-star-hover' : '', style: { filter: 'var(--icon-shadow)' }, 'aria-label': isInCollection ? 'Remove from collection' : 'Add to collection', onClick: (e) => {
                       e.stopPropagation();
                       if (!isInCollection) {
-                        addArtistToCollection({ name: currentArtist.name, image: artistImage });
+                        addArtistToCollection({ name: currentArtist.name, mbid: currentArtist.mbid, image: artistImage });
                       } else {
                         removeArtistFromCollection({ name: currentArtist.name });
                       }
@@ -650,10 +653,7 @@ const ArtistPage = React.memo(function ArtistPage(props) {
                   const albumTrack = playableAlbumTrack(t, { albumArtist: rel.artist?.name, album: rel.title, albumArt: rel.albumArt });
                   return { ...albumTrack, sources: trackSources[albumTrack.id] || {} };
                 });
-                const [firstTrack, ...remainingTracks] = tracks;
-                const taggedFirstTrack = { ...firstTrack, _playbackContext: context };
-                setQueueWithContext(remainingTracks, context, true);
-                handlePlay(taggedFirstTrack);
+                playTrackCollection(tracks, context);
               }
             },
             onAlbumAddToQueue: (rel) => {
@@ -898,7 +898,9 @@ const ArtistPage = React.memo(function ArtistPage(props) {
                     // For releases, show context menu with tracks
                     if (window.electron?.contextMenu?.showTrackMenu) {
                       // The same album menu as everywhere (lib/item-menus.js).
-                      const albumData = { ...rel, artist: currentArtist?.name };
+                      // A MusicBrainz discography card's id is its release group, so
+                      // Add to Collection keeps it (#1823); a plug-in's card id isn't one.
+                      const albumData = { ...rel, artist: currentArtist?.name, ...(isMusicBrainzId(rel.id) ? { releaseGroupMbid: rel.id } : {}) };
                       // Check prefetched cache first (use ref to avoid stale closure)
                       const prefetched = prefetchedReleasesRef.current[rel.id];
                       if (prefetched?.tracks?.length > 0) {
@@ -932,22 +934,14 @@ const ArtistPage = React.memo(function ArtistPage(props) {
                     }
                     if (tracks.length > 0) {
                       const context = { type: 'album', name: rel.title, id: rel.id };
-                      const [firstTrack, ...remainingTracks] = tracks;
-                      // Tag the first track with context so queue navigation works correctly
-                      const taggedFirstTrack = { ...firstTrack, _playbackContext: context };
-                      setQueueWithContext(remainingTracks, context, true);
-                      handlePlay(taggedFirstTrack);
+                      playTrackCollection(tracks, context);
                     } else {
                       // Fetch and play if no tracks cached
                       // Its own result: the ref is only synced after the next render.
                       const newPrefetched = { tracks: await prefetchReleaseTracks(rel, currentArtist) };
                       if (newPrefetched?.tracks?.length > 0) {
                         const context = { type: 'album', name: rel.title, id: rel.id };
-                        const [firstTrack, ...remainingTracks] = newPrefetched.tracks;
-                        // Tag the first track with context so queue navigation works correctly
-                        const taggedFirstTrack = { ...firstTrack, _playbackContext: context };
-                        setQueueWithContext(remainingTracks, context, true);
-                        handlePlay(taggedFirstTrack);
+                        playTrackCollection(newPrefetched.tracks, context);
                       }
                     }
                   },
@@ -1507,13 +1501,13 @@ const ArtistPage = React.memo(function ArtistPage(props) {
                   [...filteredArtists].sort((a, b) => b.match - a.match).map((artist, index) => React.createElement(ArtistCard, {
                     key: artist.name,
                     role: 'listitem',
-                    artist: { id: slug(artist.name || 'unknown'), name: artist.name },
+                    artist: { id: slug(artist.name || 'unknown'), name: artist.name, mbid: artist.mbid },
                     image: artist.image,
                     imageLoaded: !!artist.imageLoaded,
                     animationDelay: Math.min(index * 30, 300),
                     onOpen: () => fetchArtistData(artist.name),
                     onPlay: playArtistTopTracks,
-                    onContextMenu: () => window.showItemMenu(artistMenu({ id: slug(artist.name || 'unknown'), name: artist.name, image: artist.image }))
+                    onContextMenu: () => window.showItemMenu(artistMenu({ id: slug(artist.name || 'unknown'), name: artist.name, image: artist.image, mbid: artist.mbid }))
                   }))
                 ),
                 // Still looking: the cards' placeholders, in the real grid.

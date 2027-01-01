@@ -8,6 +8,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const ResolverLoader = require('../../resolver-loader');
 
 // Mock global fetch
 const originalFetch = global.fetch;
@@ -28,17 +29,13 @@ function loadAxe(axeFile) {
   return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
 }
 
-// Helper to extract the chat function from .axe JSON
+// Use the app's loader so methods can call other methods on the plug-in.
 function loadChatFn(axeFile) {
-  const axe = loadAxe(axeFile);
-  // eslint-disable-next-line no-eval
-  return eval(`(${axe.implementation.chat})`);
+  return new ResolverLoader().createResolverInstance(loadAxe(axeFile)).chat;
 }
 
 function loadGenerateFn(axeFile) {
-  const axe = loadAxe(axeFile);
-  if (!axe.implementation.generate) return null;
-  return eval(`(${axe.implementation.generate})`);
+  return new ResolverLoader().createResolverInstance(loadAxe(axeFile)).generate;
 }
 
 function loadTestConnectionFn(axeFile) {
@@ -185,7 +182,7 @@ describe('Claude Provider', () => {
       })
     });
 
-    await chat(sampleMessages, sampleTools, { apiKey: 'sk-ant-test', model: 'claude-sonnet-4-20250514' });
+    await chat(sampleMessages, sampleTools, { apiKey: 'sk-ant-test', model: 'claude-sonnet-5-5' });
 
     expect(mockFetch).toHaveBeenCalledWith('https://api.anthropic.com/v1/messages', expect.objectContaining({
       method: 'POST',
@@ -196,13 +193,13 @@ describe('Claude Provider', () => {
     }));
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.model).toBe('claude-sonnet-4-20250514');
+    expect(body.model).toBe('claude-sonnet-5-5');
     expect(body.system).toBe('You are a DJ assistant.');
     // System message should NOT be in the messages array
     expect(body.messages.every(m => m.role !== 'system')).toBe(true);
     expect(body.messages).toHaveLength(1); // only user message
     expect(body.tools[0].input_schema).toBeDefined();
-    expect(body.max_tokens).toBe(1024);
+    expect(body.max_tokens).toBe(16000);
   });
 
   test('parses text response', async () => {

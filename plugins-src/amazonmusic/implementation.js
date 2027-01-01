@@ -1,4 +1,4 @@
-// Source of truth for plugins/amazonmusic.axe v1.27.0.
+// Source of truth for plugins/amazonmusic.axe v1.29.0.
 // Imported from the .axe by `node scripts/build-axes.js --import`.
 // Edit here, bump manifest.version in manifest.json, then run `node scripts/build-axes.js`.
 // The functions materialize fully isolated (resolver-loader.js uses
@@ -12,6 +12,10 @@
 // The spec-search runner family (the SpecSearchSeeMorePage capture-and-replay
 // flows: the track search, M5, plus the album search and the artist-image
 // lookup, M6), the album-detail flow (lookupAlbum's candidate-ranking replay),
+// the artist's top tracks (1.28.0 — the artists-tab name → ASIN hop and the
+// artist page's TopSongsPage popular-songs read, the
+// capabilities.artistTopTracks answer for a user with neither a Last.fm key
+// nor a ListenBrainz sign-in),
 // the playlist import (M7 — the playlistDetail capture, the verbatim replay
 // and the token-driven pagination), the recommendations (M8 — the
 // music-home walk, the see-more route and the synthesized playlists section),
@@ -227,52 +231,149 @@ module.exports = {
     // teardown deleted amazon-music-logic.js) ──────────────────────────────
 
     // A loose "Stations Warning" search misses the song, so both terms are
-    // quoted — but quoting alone imposes phrase ORDER, and Amazon's matching
-    // is order-sensitive in both directions (live-verified 2026-10): Warning's
-    // "Stations" only surfaces as '"Stations" "Warning"' while ХЛЕБ's "Яйца"
-    // only surfaces as '"ХЛЕБ" "Яйца"'. So the query ORs the two orders in
-    // one page load, plus the natural-language by-form FIRST — Backstabbed's
-    // "Out Of Body Experience" is absent from the first 30 rows of both bare
-    // orders (all 30 are tracks by an artist literally named "Out of Body
-    // Experience") while the by-form returns it as row 1. The by-clause is a
-    // supplement, never a replacement: alone it returns ZERO rows for ХЛЕБ's
-    // "Яйца" and misses Warning's "Stations", so the bare orders stay. The
-    // union carries a few noise rows (titles containing "or" or "by"), which
-    // the resolver's artist+title filter and the confidence gate drop.
-    // Returns { url, searchText } — searchText is the exact string the page
-    // puts in variables.searchText, so the caller can find its own request
-    // among everything the page fires. The songs tab is always used: that is
-    // the page which fires the track search.
-    function amazonSongSearchUrl({ title, artist, query } = {}) {
+    // quoted — but quoting alone imposes phrase ORDER, and Amazon's matching is
+    // order-sensitive in both directions (live-verified 2026-10 and again
+    // 2026-12): Warning's "Stations" only surfaces as '"Stations" "Warning"'
+    // while ХЛЕБ's "Яйца" only surfaces as '"ХЛЕБ" "Яйца"'. That is why a
+    // search asks more than one question.
+    //
+    // The old answer was ONE query ORing both orders and a natural-language
+    // by-clause. It is not a union: the LEADING clause sets the ranking and the
+    // rest rewrites it, so the union is worse than its own first clause. Live
+    // 2026-12, through this plugin on a signed-in Music Unlimited account, over
+    // 52 tracks (one organ album's whole tracklist, which is the report behind
+    // this change, plus the account's resolved sources and the search cases the
+    // old union existed for) — how many put the right artist+title in the rows:
+    //
+    //   'track:"T" artist:"A"'                                     47
+    //   '"A" "T"'                                                  46
+    //   '"T" "A"'                                                  42
+    //   '"T" by "A" OR "T" "A" OR "A" "T"'  (the old query)        41
+    //   '"T" by "A"'                                              38
+    //   '"A"' alone                                                20
+    //
+    // Inge Bønnerup's "Præludium D-dur (BuxWV 139)": 18 rows with the track at
+    // row 1 for '"A" "T"', and ZERO for '"T" "A"' and for the old union —
+    // that album resolved 2 of its 14 tracks. Reversal hurts the other way: the
+    // title-first quoted order is the only one that finds Warning's "Stations"
+    // and the long Japanese titles, while '"A" "T"' finds 9 tracks it cannot.
+    // The by-clause finds nothing the two orders miss (its motivating track,
+    // Backstabbed's "Out Of Body Experience", now surfaces only for
+    // 'track:"…" artist:"…"' and for the artist alone), so it is gone rather
+    // than kept as a third request.
+    //
+    // So a title+artist search sends TWO queries and merges them (the app's
+    // matcher picks from the rows; noise is dropped there, as always):
+    //   1. the field-scoped form — Amazon's own `field:"value"` search syntax,
+    //      which its search box accepts and which answered most tracks at row 1
+    //      (all 14 of that album, at row 1);
+    //   2. the quoted title-first phrase pair, the only order that finds the
+    //      title-first class above.
+    // Together: 52 of 52, in two separate runs. Two gql replays instead of one,
+    // in parallel-safe form — the price of an answer that is the whole list and
+    // not the first clause's list. Either query failing fails the search (never a
+    // partial answer: the half that failed may be the only half that had the
+    // track, and a partial resolve is what the app caches as a miss).
+    //
+    // A free-text query (the Search page) stays one query: it is the user's own
+    // words, already ordered. Returns [{ url, searchText, kind }] — searchText is
+    // the exact string the page puts in variables.searchText, so the caller can
+    // find its own request among everything the page fires. The songs tab is
+    // always used: that is the page which fires the track search.
+    const cleanSearchText = (value) => String(value || '').replace(/[\p{Cc}]+/gu, ' ');
+    function amazonSongSearchUrls(input) {
+      const opts = typeof input === 'string' ? { query: input } : (input || {});
       // Titles and artists are track metadata, not typed text: control
       // characters never belong in them. One surviving into searchText and
       // being normalized differently by hornet would leave the runner waiting
       // out its capture window for a request it can never match — one junk
       // string tripping the shared search breaker (the same fold
-      // amazonArtistSearchUrl applies to a name).
-      const clean = (value) => String(value || '').replace(/[\p{Cc}]+/gu, ' ');
-      const quote = (value) => '"' + clean(value).replace(/"/g, '').trim() + '"';
-      let q = '';
-      if ((title && String(title).trim()) || (artist && String(artist).trim())) {
-        const titlePart = title && String(title).trim() ? quote(title) : '';
-        const artistPart = artist && String(artist).trim() ? quote(artist) : '';
-        q = titlePart && artistPart
-          ? titlePart + ' by ' + artistPart + ' OR ' + titlePart + ' ' + artistPart + ' OR ' + artistPart + ' ' + titlePart
-          : titlePart || artistPart;
+      // amazonArtistSearchUrl applies to a name). An embedded quote is stripped
+      // for the same reason in reverse: it would end the phrase early.
+      const term = (value) => cleanSearchText(value).replace(/"/g, '').trim();
+      const title = term(opts.title);
+      const artist = term(opts.artist);
+      const texts = [];
+      if (title && artist) {
+        texts.push({ text: 'track:"' + title + '" artist:"' + artist + '"', kind: 'field' });
+        texts.push({ text: '"' + title + '" "' + artist + '"', kind: 'quoted' });
+      } else if (title || artist) {
+        texts.push({ text: '"' + (title || artist) + '"', kind: 'text' });
       } else {
-        q = clean(query).trim();
+        texts.push({ text: cleanSearchText(opts.query).trim(), kind: 'text' });
       }
-      if (!q) return null;
-      let url;
-      try {
-        url = 'https://music.amazon.com/search/' + encodeURIComponent(q) + '/songs';
-      } catch (e) {
-        // A lone surrogate in metadata makes encodeURIComponent throw; a query
-        // that malformed is garbage, not a search — miss, never an exception
-        // (the callers' catch would cache it as a noMatch).
-        return null;
+      const out = [];
+      for (const entry of texts) {
+        if (!entry.text) continue;
+        let url;
+        try {
+          url = 'https://music.amazon.com/search/' + encodeURIComponent(entry.text) + '/songs';
+        } catch (e) {
+          // A lone surrogate in metadata makes encodeURIComponent throw; a
+          // query that malformed is garbage, not a search — miss, never an
+          // exception (the callers' catch would cache it as a noMatch).
+          continue;
+        }
+        out.push({ url, searchText: entry.text, kind: entry.kind });
       }
-      return { url, searchText: q };
+      return out;
+    }
+
+    // The structured track search: the internal gql's PER-FIELD form of the
+    // same search — `searchTracks(searchOptions: { searchFilters: [{ field,
+    // query }], limit })`. It is the shape Amazon's documented Music Web API
+    // exposes (developer.amazon.com/docs/music/API_web_search*.html: SearchTrackFilter /
+    // TrackFieldType, `name`, `artistName`, `isrc`, …), and the internal gql
+    // behind music.amazon.com takes it too — live-verified 2026-12 on a
+    // signed-in session: `name`, `artistName` and `isrc` filter exactly, an
+    // unknown `field` folds to a free match, and the nodes carry the same Track
+    // entity the spec search returns (contributingArtists, album.shortTitle,
+    // images, parentalSettings). The documented partner API itself is out of
+    // reach for us — it wants an LWA token plus a Security Profile ID the
+    // Amazon Music service has enabled (closed beta), not the user's web
+    // session — but its schema is this one.
+    //
+    // Why it is tried first, and why the two quoted queries stay: ONE request
+    // answers what the page-fired pair answers, and at least as well. Live
+    // 2026-12 over the 52-track sample (the organ album, the account's resolved
+    // sources, the old union's cases): this found 52/52 (51 by a strict
+    // single-artist comparison — the one difference is the split "Philip
+    // Bailey, Phil Collins" credit the app's own matcher folds), where the
+    // quoted pair found 52/52 over two requests, and the `track:"T"
+    // artist:"A"` string form missed five tracks this returns (Warning's
+    // "Stations" at row 1 among them). But the WEB APP NEVER FIRES THIS
+    // OPERATION — no `searchTracks` document exists in the hornet bundle (the
+    // page only fires SpecSearchSeeMorePage / SpecSearchPage) — so it is not
+    // covered by the page's own request contract and Amazon can gate or rename
+    // it independently of the web UI. It is therefore an OPTIMISATION with the
+    // page-fired pair as its fallback (structuredTrackSearch), never the only
+    // path: a failure marks it off for a minute and the pair answers, so a
+    // gated field costs one extra request a minute rather than one per resolve.
+    //
+    // The filter values are JSON-escaped, and JSON string syntax is GraphQL
+    // string syntax for everything a title or artist name holds (\", \n,
+    // \uXXXX), so a quote in a title cannot break out of the literal.
+    const STRUCTURED_SEARCH_RETRY_MS = 60 * 1000;
+    function amazonStructuredTrackQuery({ title, artist, limit = 100 } = {}) {
+      const literal = (value) => JSON.stringify(String(value == null ? '' : value));
+      const filters = [];
+      if (title) filters.push('{ field: "name", query: ' + literal(title) + ' }');
+      if (artist) filters.push('{ field: "artistName", query: ' + literal(artist) + ' }');
+      if (!filters.length) return null;
+      return 'query ParachordTrackSearch { searchTracks(searchOptions: { limit: ' + Number(limit) + ', searchFilters: [' + filters.join(', ') + '] }) { pageInfo { hasNextPage } edges { node { __typename id title duration contributingArtists { edges { role node { name } } } album { id title shortTitle } images { url width height imageType } parentalSettings { hasExplicitLanguage } } } } }';
+    }
+
+    // The structured answer -> the same rows every other search maps. An ABSENT
+    // (or null) searchTracks envelope is a miss for THIS path and benches it —
+    // the caller falls back to the page-fired queries. A present envelope with
+    // no edges is not a verdict either: the caller asks the page-fired pair too
+    // (an empty answer is the shape a silently degraded filter takes) and does
+    // not bench the field.
+    function tracksFromStructuredSearch(data) {
+      const connection = data && data.searchTracks;
+      if (!connection || typeof connection !== 'object') return { tracks: [], envelope: false };
+      const edges = Array.isArray(connection.edges) ? connection.edges : [];
+      return { tracks: edges.map(trackFromGqlEdge).filter(Boolean), envelope: true };
     }
 
     // The search request the page fired for OUR query — matched on
@@ -305,14 +406,32 @@ module.exports = {
     }
 
     // The albums tab of the same spec search (the plugin's albumSearch
-    // capability): the same quoted-or query the songs search builds, on the
-    // /albums tab. (The host copy in amazon-music-logic.js died with the
-    // host-side album search — this is the only one now.)
+    // capability). ONE quoted pair, artist first: an album search is one album
+    // and the album tab is not the track search's order lottery — live
+    // 2026-12, the artist-first pair returned the album (and its siblings, e.g.
+    // all six Buxtehude Orgelværker volumes) where the old OR union returned one
+    // row, so there is nothing for a second request to buy here. A free-text
+    // query is the user's own words, passed through trimmed. (The host copy in
+    // amazon-music-logic.js died with the host-side album search — this is the
+    // only one now.)
     function amazonAlbumSearchUrl(input) {
-      const opts = typeof input === 'string' ? { query: input } : input;
-      const spec = amazonSongSearchUrl(opts || {});
-      if (!spec) return null;
-      return { url: spec.url.replace(/\/songs$/, '/albums'), searchText: spec.searchText };
+      const opts = typeof input === 'string' ? { query: input } : (input || {});
+      const term = (value) => cleanSearchText(value).replace(/"/g, '').trim();
+      const title = term(opts.title);
+      const artist = term(opts.artist);
+      const q = title && artist
+        ? '"' + artist + '" "' + title + '"'
+        : title || artist
+          ? '"' + (title || artist) + '"'
+          : cleanSearchText(opts.query).trim();
+      if (!q) return null;
+      let url;
+      try {
+        url = 'https://music.amazon.com/search/' + encodeURIComponent(q) + '/albums';
+      } catch (e) {
+        return null;
+      }
+      return { url, searchText: q };
     }
 
     // The artists tab URL for an artist NAME (the artist-image chain passes a
@@ -718,16 +837,36 @@ module.exports = {
       return { asin: node.id, name: String(node.name).slice(0, 200), imageUrl: picked ? picked.url : null };
     }
 
-    // The artist-spec response → the artist's photo URL, or null. Same
-    // envelope semantics as searchAlbumsFromGql. The edges are ranked by
+    // The identity key for a name → ARTIST hop, where the match decides whose
+    // catalogue is read rather than which photo is shown: case, diacritics and
+    // punctuation folded, but a leading "The" and "&" KEPT. They are
+    // cosmetic for a photo pick and are exactly what folds two different
+    // artists into one key — "Cure"/"The Cure", "Band"/"The Band",
+    // "Used"/"The Used" — and Amazon's own ranking puts the folded twin
+    // first ('warning' leads with 'The Warning', the case the photo lookup's
+    // comment records), so the lenient fold would play a namesake's popular
+    // songs. The plugin plays exactly the artist it was asked about, or
+    // nothing.
+    function amazonArtistIdentityKey(name) {
+      let out = String(name || '');
+      try { out = out.normalize('NFKD').replace(/\p{M}/gu, ''); } catch (e) { /* old engines */ }
+      return out.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    }
+
+    // The artist-spec response → the artist whose normalized name equals the
+    // requested one: { artist: { asin, name, imageUrl } | null, envelope }.
+    // Same envelope semantics as searchAlbumsFromGql. The edges are ranked by
     // Amazon and the top hit is not always the exact name ('warning' leads
-    // with 'The Warning', and both fold to the same key anyway). The photo
+    // with 'The Warning', and both fold to the same key anyway). The match
     // comes only from the FIRST node whose normalized name equals the
     // requested one — never from another artist the search happened to rank
-    // higher, however similar ('Fates Warning' is not 'Warning').
-    function searchArtistImageFromGql(data, artistName) {
+    // higher, however similar ('Fates Warning' is not 'Warning'). The one
+    // matcher serves both callers: the artist photo (searchArtistImageFromGql,
+    // the LENIENT fold — a photo is cosmetic) and the artist entry the
+    // top-songs flow needs ({ strict: true }, the identity fold above).
+    function artistMatchFromGqlSearch(data, artistName, { strict = false } = {}) {
       const search = data && data.specificationSearch;
-      if (!search || typeof search !== 'object') return { url: null, envelope: false };
+      if (!search || typeof search !== 'object') return { artist: null, envelope: false };
       const results = Array.isArray(search.result) ? search.result : [];
       let spec = null;
       for (const r of results) {
@@ -741,10 +880,18 @@ module.exports = {
       const artists = ((spec && spec.edges) || [])
         .map(e => artistFromGqlSearchNode(e && e.node))
         .filter(Boolean);
-      const wanted = amazonNormalizeArtistName(artistName);
-      if (!wanted) return { url: null, envelope: true };
-      const match = artists.find(a => amazonNormalizeArtistName(a.name) === wanted);
-      return { url: (match && match.imageUrl) || null, envelope: true };
+      const key = strict ? amazonArtistIdentityKey : amazonNormalizeArtistName;
+      const wanted = key(artistName);
+      if (!wanted) return { artist: null, envelope: true };
+      const match = artists.find(a => key(a.name) === wanted);
+      return { artist: match || null, envelope: true };
+    }
+
+    // The artist-spec response → the artist's photo URL, or null (the artist
+    // image chain's answer; artistMatchFromGqlSearch does the matching).
+    function searchArtistImageFromGql(data, artistName) {
+      const out = artistMatchFromGqlSearch(data, artistName);
+      return { url: (out.artist && out.artist.imageUrl) || null, envelope: out.envelope };
     }
 
     // Write-shaped gql names (a replay would repeat the action on the user's
@@ -875,6 +1022,136 @@ module.exports = {
           explicit: cleaned.explicit || !!(album.parentalSettings && album.parentalSettings.hasExplicitLanguage),
           tracks
         },
+        envelope: true
+      };
+    }
+
+    // ── An artist's popular songs (capabilities.artistTopTracks) ─────────────
+    // The artist's "Popular Songs" list lives at
+    // https://music.amazon.com/browse/tracks/artist/<artist ASIN>/popular-songs
+    // and the page fires ONE read for it — TopSongsPage, live-captured
+    // 2026-12 from Pink Floyd's page:
+    //
+    //   variables  { id: <artist ASIN>, firstLimit: 20, isAuthenticated }
+    //   answer     data.artist.tracks { edges[] of Track nodes,
+    //                                  pageInfo { hasNextPage, token } }
+    //
+    // The nodes are the SAME Track entity the searches return, so the rows
+    // map with the shared trackFromGqlEdge (a Track-spec guard included: an
+    // Album/Artist edge in the track slot must never become a song). Two
+    // differences from a search's edges, both live-verified: the nodes carry
+    // NO `duration` (a search's is seconds, and this contract speaks ms), so
+    // the answer leaves the length out entirely — the playbar reads the real
+    // one as the track plays, never a guessed or wrong-unit one — and the
+    // connection paginates by pageInfo.token passed back as the `afterCursor`
+    // variable (firstLimit is honored to at least 100, unlike the home
+    // connection's ceiling at 20; the walk still pages rather than trusting
+    // one big request).
+    const TOP_SONGS_OP = 'TopSongsPage';
+    // The page asks for 20 rows; the walk asks for its own limit on the first
+    // page and follows the token only when a caller wants more. Bounded like
+    // every other connection walk here.
+    const TOP_SONGS_MAX_PAGES = 3;
+    const TOP_SONGS_DEFAULT_LIMIT = 10;
+    const TOP_SONGS_MAX_LIMIT = 100;
+    // An artist's popular list is Amazon's ranking of the artist's catalogue,
+    // not the account's own data: it changes over weeks, not seconds. Kept 30
+    // min like the recommendations' parsed home (RECOMMENDATIONS_CACHE_TTL_MS),
+    // so Spinoff's top-ups and a re-press of Play do not each pay a page load.
+    // A successful EMPTY answer is a real answer and is kept too (the same
+    // rule as every other cache here); failures are never cached.
+    const TOP_SONGS_CACHE_TTL_MS = 30 * 60 * 1000;
+    const TOP_SONGS_CACHE_MAX = 50;
+    // A name → artist ASIN mapping is stable metadata (an artist's ASIN never
+    // changes), so it is kept far longer than the list itself. A MISS is kept
+    // for 1h only: Amazon's artist ranking/coverage does change for the
+    // obscure end, and an artist that appears there later must be found
+    // without waiting a day.
+    const ARTIST_ASIN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+    const ARTIST_ASIN_MISS_TTL_MS = 60 * 60 * 1000;
+    const ARTIST_ASIN_CACHE_MAX = 200;
+
+    // The artist's popular-songs page URL. The ASIN shape is checked only
+    // loosely (alphanumeric, a sane length): a stricter 10-char rule would
+    // reject any future id shape and turn a working artist into a miss, while
+    // a malformed one would only 404 into a not-ready load failure.
+    function amazonTopSongsUrl(artistAsin) {
+      const id = String(artistAsin || '').trim().toUpperCase();
+      if (!/^[A-Z0-9]{5,32}$/.test(id)) return null;
+      return 'https://music.amazon.com/browse/tracks/artist/' + id + '/popular-songs';
+    }
+
+    // The page's own TopSongsPage request among captured bodies: matched on
+    // the operation name AND variables.id (the artist ASIN), never on
+    // first-arrival — the page fires other reads carrying the same id. A
+    // write-shaped operation never matches (a replay would repeat an action
+    // on the account), and with the hornet-rename hedge the LAST read
+    // carrying the artist id is the fallback; the replay's parse proves which
+    // one answered.
+    function amazonTopSongsRequest(bodies, artistAsin) {
+      const wanted = String(artistAsin || '').trim().toUpperCase();
+      if (!wanted) return null;
+      let named = null;
+      let other = null;
+      for (const raw of (Array.isArray(bodies) ? bodies : [])) {
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch (e) { continue; }
+        const batch = Array.isArray(parsed) ? parsed : [parsed];
+        for (const req of batch) {
+          const opName = String((req && req.operationName) || '');
+          if (GQL_WRITE_OP.test(opName) || GQL_MUTATION_NAME.test(opName)) continue;
+          if (/^\s*mutation\b/.test(String((req && req.query) || ''))) continue;
+          const vars = req && req.variables;
+          if (!vars || typeof vars !== 'object') continue;
+          if (String(vars.id || '').toUpperCase() !== wanted) continue;
+          if (opName === TOP_SONGS_OP) named = req;
+          else other = req;
+        }
+      }
+      return named || other;
+    }
+
+    // A deep clone of a TopSongsPage request body with the artist, page size
+    // and cursor patched. Everything else — isAuthenticated, the feature
+    // flags, extensions with the APQ hash — stays byte-identical to the
+    // capture (the "replay verbatim" rule: the page's own isAuthenticated is
+    // the session's truth, never ours to assert).
+    function topSongsBodyWithVars(body, { artistAsin, firstLimit, afterCursor } = {}) {
+      const out = JSON.parse(JSON.stringify(body || {}));
+      if (!out.variables || typeof out.variables !== 'object') out.variables = {};
+      const id = String(artistAsin || '').trim().toUpperCase();
+      if (id) out.variables.id = id;
+      if (Number.isFinite(firstLimit)) out.variables.firstLimit = firstLimit;
+      if (afterCursor != null) out.variables.afterCursor = afterCursor;
+      else delete out.variables.afterCursor;
+      return out;
+    }
+
+    // The TopSongsPage response → the next page of an artist's popular songs.
+    // Only a PRESENT connection is an answer: `artist.tracks` with an
+    // `edges` array. Everything else is structural — no `data.artist` (a
+    // hornet rename), `artist: null` (an id Amazon doesn't know: with the
+    // strict name hop that means our own ASIN is wrong, and a partial answer's
+    // null must not be memoized as a real empty), no `tracks` key, or a
+    // connection with no `edges` (a rename inside the connection, which would
+    // otherwise read as "no top tracks" for 30 minutes). The caller throws
+    // not-ready for all of them, never an empty list. `artist.tracks: null` is
+    // the one real empty answer (an artist with nothing popular to list).
+    function topSongsFromGql(data) {
+      if (!data || typeof data !== 'object' || !('artist' in data)) return { tracks: [], nextCursor: null, envelope: false };
+      const artist = data.artist;
+      if (!artist || typeof artist !== 'object' || !('tracks' in artist)) return { tracks: [], nextCursor: null, envelope: false };
+      const tracks = artist.tracks;
+      if (tracks === null) return { tracks: [], nextCursor: null, envelope: true, empty: true };
+      if (!tracks || typeof tracks !== 'object' || !Array.isArray(tracks.edges)) return { tracks: [], nextCursor: null, envelope: false };
+      const edges = tracks.edges;
+      const pageInfo = (tracks && tracks.pageInfo) || {};
+      const nextCursor = pageInfo.hasNextPage && typeof pageInfo.token === 'string' && pageInfo.token
+        ? pageInfo.token
+        : null;
+      return {
+        tracks: edges.map(trackFromGqlEdge).filter(Boolean),
+        nextCursor: nextCursor,
         envelope: true
       };
     }
@@ -2799,7 +3076,10 @@ module.exports = {
       pageBlocksPlayback,
       amazonAuthCookieState,
       isAmazonMusicPage,
-      amazonSongSearchUrl,
+      amazonSongSearchUrls,
+      amazonStructuredTrackQuery,
+      tracksFromStructuredSearch,
+      STRUCTURED_SEARCH_RETRY_MS,
       amazonSpecSearchRequest,
       amazonAlbumSearchUrl,
       amazonArtistSearchUrl,
@@ -2824,7 +3104,22 @@ module.exports = {
       searchAlbumsFromGql,
       albumFromGqlSearchNode,
       searchArtistImageFromGql,
+      artistMatchFromGqlSearch,
       artistFromGqlSearchNode,
+      amazonArtistIdentityKey,
+      TOP_SONGS_OP,
+      TOP_SONGS_MAX_PAGES,
+      TOP_SONGS_DEFAULT_LIMIT,
+      TOP_SONGS_MAX_LIMIT,
+      TOP_SONGS_CACHE_TTL_MS,
+      TOP_SONGS_CACHE_MAX,
+      ARTIST_ASIN_TTL_MS,
+      ARTIST_ASIN_MISS_TTL_MS,
+      ARTIST_ASIN_CACHE_MAX,
+      amazonTopSongsUrl,
+      amazonTopSongsRequest,
+      topSongsBodyWithVars,
+      topSongsFromGql,
       amazonAlbumDetailCandidates,
       albumTracksConnectionIn,
       albumDetailFromGql,
@@ -3456,10 +3751,20 @@ module.exports = {
     this._specSearchTemplate = null;
     this._musicHomeTemplate = null;
     this._seeMoreTemplate = null;
+    // An artist's popular songs (capabilities.artistTopTracks): the template
+    // embeds the old session's csrf headers, the parsed lists are the old
+    // account's read, and the name→ASIN map is that account's search result.
+    this._topSongsTemplate = null;
+    this._topSongsCache = null;
+    this._artistAsinCache = null;
     this._recommendationsCache = null;
     this._seeMorePages = new Map();
     this._musicHomeVariant = null;
     this._searchBreaker = null;
+    // The structured search's "field unavailable" marker: 60s bounded and
+    // self-healing, but it belongs to the session like the breaker's counts —
+    // a fresh session is the recovery path.
+    this._structuredSearchOffUntil = 0;
     // The final accounting (the returned promise is signOut's to await
     // before the clear; every other caller fires it best-effort).
     let finalPost = null;
@@ -3483,6 +3788,9 @@ module.exports = {
     this._lovesEntry = null;
     this._lovesList = null;
     this._lovesOwnedFailedAt = null;
+    // The top-songs list's purchases read (plugin 1.28.x): the same remembered
+    // failure, for the same reason — and it belongs to the account too.
+    this._topSongsOwnedFailedAt = null;
     this._csrfHarvest = null;
     this._configRead = null;
     return finalPost;
@@ -5008,26 +5316,21 @@ module.exports = {
       if (plan !== 'unlimited') {
         rows = await this.searchOwned(payload, plan);
       } else {
-        const spec = lib.amazonSongSearchUrl(
-          typeof payload === 'string' ? { query: payload } : payload
-        );
-        if (!spec) return [];
+        const specs = lib.amazonSongSearchUrls(payload);
+        if (!specs.length) return [];
         // The DRM session-context mint's benign query (#1356 M9): the plugin's
         // own most recent search text, already in the user's Amazon history via
         // this very search — the old host mint read the host store's
         // search_history for the same reason (the plugin cannot read the host
-        // store, so it keeps its own).
-        this._lastSearchText = spec.searchText;
-        rows = await this.specSearch({
-          url: spec.url,
-          searchText: spec.searchText,
-          specType: 'track',
-          noun: 'tracks',
-          parse: (data) => {
-            const out = lib.searchTracksFromGql(data);
-            return { rows: out.tracks, envelope: out.envelope };
-          }
-        });
+        // store, so it keeps its own). The natural-language one (a title+artist
+        // search's last query), never the field-scoped syntax. Recorded before
+        // either path so the mint's query is the same whichever answered.
+        this._lastSearchText = specs[specs.length - 1].searchText;
+        // ONE structured request first (see amazonStructuredTrackQuery), and
+        // the page-fired pair when it cannot answer — the web app never fires
+        // searchTracks, so it can never be the only path.
+        rows = await this.structuredTrackSearch(payload);
+        if (rows === null) rows = await this.specTrackSearch(specs);
       }
       console.log('[Amazon] resolver search', payload, rows.length);
       return rows.map(function (t) {
@@ -5079,6 +5382,128 @@ module.exports = {
       throw unknownErr;
     }
   },
+  // The structured track search (see amazonStructuredTrackQuery in _lib): one
+  // request when the session's request headers are already in hand — a fresh
+  // spec-search template, which also means the page-fired path has run once
+  // this session (it is what mints one). Returns null whenever it cannot
+  // answer, so the caller runs the page-fired pair; a failure marks it off for
+  // STRUCTURED_SEARCH_RETRY_MS, so a gated or renamed field costs one extra
+  // request a minute instead of one per resolve. Never throws for its own
+  // failures: it is an optimisation, and the page-fired path owns the
+  // not-ready contract.
+  structuredTrackSearch: async function (payload) {
+    const lib = this.requireLib();
+    if (!payload || typeof payload !== 'object') return null;
+    if (!payload.title || !payload.artist) return null;
+    const now = Date.now();
+    if (now < (this._structuredSearchOffUntil || 0)) return null;
+    const template = this._specSearchTemplate;
+    if (!lib.specTemplateIsFresh(template, now)) return null;
+    // A replay needs an Amazon-origin page world (cookies, CORS), the rule
+    // every other replay fast path follows: the show view parks on about:blank
+    // 30s after activity ends, and a fetch from there cannot work. A parked
+    // view (or a wall) is a MISS that leaves no mark — the page-fired path
+    // runs instead and its page flow navigates the view off — never "the
+    // field is gone", which would bench the optimisation for a minute after
+    // every idle gap. The state read also runs the session-generation check,
+    // which may drop the template.
+    const state = await this.sessionState();
+    if (!state) return null;
+    if (this._specSearchTemplate !== template) return null;
+    const href = state.url;
+    if (!href || !lib.isAmazonMusicPage(href)) return null;
+    if (lib.pageBlocksPlayback(href)) {
+      console.log('[Amazon] structured track search skipped: the view is on ' + href + '; the page flow will navigate it off');
+      return null;
+    }
+    const query = lib.amazonStructuredTrackQuery(payload);
+    if (!query) return null;
+    let outcome;
+    try {
+      outcome = await this.replayGql({ url: template.url, headers: template.headers }, { query });
+    } catch (error) {
+      // A HARD rejection (the invoke refused, the view destroyed mid-replay)
+      // is the same "cannot answer" as an error envelope: the page-fired pair
+      // re-decides view state itself.
+      outcome = { error: (error && error.message) || String(error) };
+    }
+    // A navigation holds the host's readers/writer gate: transient, NOT a
+    // verdict on the field (the same rule trySpecReplay follows) — the
+    // page-fired path queues behind that navigation anyway.
+    if (outcome && outcome.error === 'busy') return null;
+    if (outcome && !outcome.error) {
+      const { tracks, envelope } = lib.tracksFromStructuredSearch(outcome.parsed && outcome.parsed.data);
+      if (envelope && tracks.length) {
+        console.log('[Amazon] structured track search (' + tracks.length + ')', payload.title, '—', payload.artist);
+        return tracks;
+      }
+      if (envelope) {
+        // The field answered but found nothing. Let the page-fired pair ask
+        // too, with no cooldown: an empty answer is the one shape a silently
+        // degraded filter takes (a `field` that stops matching folds to a
+        // free-text or no match), and the app would cache the miss for 30
+        // days. An empty answer is also what a genuine miss looks like, and
+        // the host caches that, so the second ask costs one miss, not one
+        // per resolve.
+        console.log('[Amazon] structured track search found nothing; asking the page-fired queries too');
+        return null;
+      }
+    }
+    this._structuredSearchOffUntil = Date.now() + lib.STRUCTURED_SEARCH_RETRY_MS;
+    console.warn('[Amazon] structured track search unavailable (' + ((outcome && outcome.error) || 'no searchTracks envelope') + '); using the page-fired queries for ' + Math.round(lib.STRUCTURED_SEARCH_RETRY_MS / 1000) + 's');
+    return null;
+  },
+
+  // The page-fired track search: the queries amazonSongSearchUrls builds, one
+  // lookup each, merged by ASIN in query order (the app's matcher picks from
+  // the rows, and the plugin's own order is its tie-break). Sequential on
+  // purpose: the first search is the one that pays a page load when the
+  // template is cold, and a later one replays that template (unless its replay
+  // fails, which re-mints via the page flow) — asking them in parallel would
+  // load two pages.
+  specTrackSearch: async function (specs) {
+    const lib = this.requireLib();
+    const parse = (data) => {
+      const out = lib.searchTracksFromGql(data);
+      return { rows: out.tracks, envelope: out.envelope };
+    };
+    const rows = [];
+    const seen = new Set();
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i];
+      let part;
+      try {
+        part = await this.specSearch({
+          url: spec.url,
+          searchText: spec.searchText,
+          specType: 'track',
+          noun: 'tracks',
+          parse
+        });
+      } catch (error) {
+        // ANY query's failure fails the search — the single-query contract this
+        // replaced, kept deliberately. A partial answer would be worse than an
+        // error here: the rows in hand may be exactly the ones the failed query
+        // was needed for (the quoted order is the only one that finds Warning's
+        // "Stations"), the app would find no match, and it would cache a 30-day
+        // `noMatch` for a track the plug-in could not ask about — while a
+        // readiness failure (load-failed, not-signed-in, superseded, not-ready)
+        // is never cached and is re-asked next time. The log names the query so
+        // a failure reads as which half of the search broke.
+        console.warn('[Amazon] search: the ' + spec.kind + ' query failed (' + (error && (error.code || error.reason || error.message)) + ')');
+        throw error;
+      }
+      for (const t of part) {
+        const key = t.asin || (String(t.artist || '').toLowerCase() + '|' + String(t.title || '').toLowerCase());
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push(t);
+      }
+      console.log('[Amazon] resolver search query (' + spec.kind + ', ' + part.length + ')', spec.searchText);
+    }
+    return rows;
+  },
+
   resolve: async function (artist, track, album, config) {
     // The search's results, unfiltered: which one is the track is the app's
     // choice now (parachord#1258 step 2), made by the shared matcher in
@@ -5089,12 +5514,11 @@ module.exports = {
     // has the album, so a studio cut beats the live album's copy of it, and it
     // knows the version words a service's own catalog doesn't tag.
     //
-    // What stays is the search itself, which is service-specific: the quoted
-    // by-form over the songs spec page, the plan gate that keeps a Prime
-    // account's search to what it bought, and the not-ready throws. The
-    // OR-union brings noise rows matching the literal "or"/"by" keywords; the
-    // app's gate is what drops them now, as it always was for the rows this
-    // function never saw.
+    // What stays is the search itself, which is service-specific: the two
+    // queries a title+artist search sends (see amazonSongSearchUrls on why it
+    // is two), the plan gate that keeps a Prime account's search to what it
+    // bought, and the not-ready throws. Noise rows are the app gate's business,
+    // as they always were for the rows this function never saw.
     console.log('[Amazon] resolver resolve', artist, track);
     var results = await this.search({ title: track, artist: artist }, config);
     return results || [];
@@ -5270,6 +5694,468 @@ module.exports = {
       // artist-image chain contracts a miss, never an exception.
       console.warn('[Amazon] artist image for ' + String(artistName) + ' failed: ' + (error && error.reason) + ' ' + (error && error.message));
       return null;
+    }
+  },
+
+  // ── An artist's top tracks (capabilities.artistTopTracks) ──────────────────
+  // The plug-in side of "Play top tracks" on an artist, Add Top 10 to Queue,
+  // Spinoff's top-up and an artist-only radio seed (docs/architecture/
+  // plugins.md, "An artist's top tracks"; #1539 step 2 put the capability on
+  // the plug-ins, and this makes a music plug-in the answer when the account
+  // has neither Last.fm nor ListenBrainz). The host asks every plug-in
+  // declaring the capability and plays the FIRST non-empty list in the user's
+  // order — never a merge — so the list's own ranking is what matters:
+  // Amazon's Popular Songs for the artist, top to bottom.
+  //
+  // Contract: getArtistTopTracks({ name, mbid?, limit? }, config) →
+  // [{ title, artist, album?, duration? (ms), mbid?, listens? }], most
+  // played first; a miss is [] and a readiness failure THROWS notReady (the
+  // probe rule every capability here follows — an empty answer is a real one
+  // and must never stand in for "signed out"). mbid is accepted and unused:
+  // Amazon keys its catalogue by ASIN, and the name→ASIN hop is the artist
+  // search (artistAsinFor). Only the artist's name is matched, so nothing is
+  // guessed from an id Amazon never issued.
+  //
+  // NOT plan-gated: this is discovery, like the album catalog, artist photos
+  // and the recommendations — a Prime account's artist page still lists its
+  // popular songs. What plays is the plan's own business: a row carries its
+  // `source` only when this account can play it (playableTopSongSources —
+  // everything on Music Unlimited, the bought tracks off it), and a row
+  // without one is resolved per track by the app exactly as a Last.fm list
+  // is. Never a promise this plug-in cannot keep.
+  getArtistTopTracks: async function (artist, config) {
+    try {
+      if (!this.hostBridge('webSession')) {
+        console.warn('Amazon Music: webSession bridge not available');
+        return [];
+      }
+      const lib = this.requireLib();
+      const name = String((artist && artist.name) || '').trim();
+      // A name is all this can be asked with: no artist, no list (never a
+      // throw — the caller has nothing to fix).
+      if (name.length < 2) return [];
+      const wanted = Number(artist && artist.limit);
+      const limit = Number.isFinite(wanted) && wanted > 0
+        ? Math.min(Math.floor(wanted), lib.TOP_SONGS_MAX_LIMIT)
+        : lib.TOP_SONGS_DEFAULT_LIMIT;
+      // Signed out is notReady('not-signed-in'), never an empty list (the rule
+      // every Amazon capability follows; the sign-out also drops the plan
+      // cache). What the app makes of that rejection is the app's: today
+      // findArtistTopTracks treats it as a failed ask and the artist page says
+      // "Couldn't load … top tracks. Try again." — there is no sign-in prompt
+      // on this path (#1624's prompt flow covers refused plays, a plug-in's own
+      // search and import, not a capability that threw).
+      if (!(await this.isSignedIn())) {
+        this._planState = null;
+        throw lib.notReady('not-signed-in', 'Sign in and choose an Amazon Music profile');
+      }
+      const asin = await this.artistAsinFor(name);
+      if (!asin) {
+        console.log('[Amazon] top tracks for ' + name + ': no Amazon artist match');
+        return [];
+      }
+      // The cache answers when the walk that filled it ran the connection to
+      // its end (so it IS the whole list, however short — an artist with two
+      // popular songs, or none) or when it holds at least the caller's limit.
+      // A list read for Play's 10 is not "the artist has 10 popular songs":
+      // a later ask for 50 re-reads rather than reporting a short list.
+      const cached = this.topSongsCache().get(asin);
+      if (cached && Date.now() - cached.fetchedAt < lib.TOP_SONGS_CACHE_TTL_MS
+        && (cached.complete || cached.rows.length >= limit)) {
+        console.log('[Amazon] top tracks for ' + name + ' (' + asin + ') from the cache: ' + cached.rows.length);
+        const cachedRows = cached.rows.slice(0, limit);
+        const cachedSources = await this.playableTopSongSources(cachedRows);
+        return cachedRows.map((t) => this.topSongsContractRow(t, cachedSources.get(t.asin) || null));
+      }
+      const answer = await this.topSongs(asin, limit);
+      // A SKIP (null): the job waited past the page-flow budget, so this ask
+      // gets no list and — the important half — caches nothing. Storing the
+      // empty answer would tell the next 30 minutes that this artist has no
+      // popular songs.
+      if (!answer) return [];
+      // A successful answer — empty included — is kept: an artist with no
+      // popular list is a real answer, and re-asking on every Play would pay
+      // a page load each time. Failures threw above and cache nothing.
+      this.rememberTopSongs(asin, answer.rows, answer.complete);
+      const rows = answer.rows.slice(0, limit);
+      const sources = await this.playableTopSongSources(rows);
+      console.log('[Amazon] top tracks for ' + name + ' (' + asin + '): ' + answer.rows.length + ', ' + sources.size + ' playable source(s)');
+      return rows.map((t) => this.topSongsContractRow(t, sources.get(t.asin) || null));
+    } catch (error) {
+      if (error && error.notReady) throw error;
+      var reason = error && error.reason;
+      // Readiness failures are never a miss (the rule search() spells out):
+      // not-signed-in asks for the sign-in, the rest are transient.
+      if (
+        reason === 'not-ready' ||
+        reason === 'not-signed-in' ||
+        reason === 'load-failed' ||
+        reason === 'superseded'
+      ) {
+        var err = new Error('Amazon Music not ready');
+        err.notReady = true;
+        err.code = reason;
+        throw err;
+      }
+      console.error('Amazon Music top tracks error:', error);
+      var unknownErr = new Error('Amazon Music not ready');
+      unknownErr.notReady = true;
+      unknownErr.code = reason || 'not-ready';
+      throw unknownErr;
+    }
+  },
+
+  // The name → artist ASIN hop, through the artists tab of the same spec
+  // search the artist-photo lookup uses (amazonArtistSearchUrl + the one
+  // name matcher, artistMatchFromGqlSearch) — the artist page's URL is keyed
+  // on the ASIN and the plugin has no other way to name an artist. Kept per
+  // instance: an ASIN never changes, so a hit lasts a week and a miss an hour
+  // (a fresh account or a newly covered artist must be found without waiting
+  // a day). Returns null for "Amazon doesn't know this name" — a miss, not a
+  // failure; a structural search failure throws (the runner's notReady), and
+  // the caller maps it.
+  artistAsinFor: async function (name) {
+    const lib = this.requireLib();
+    // Keyed on the STRICT identity fold for the same reason the match is: with
+    // the lenient fold a miss cached for "Warning" would answer "The Warning"
+    // (and a hit for one would answer the other) without a request.
+    const key = lib.amazonArtistIdentityKey(name) || String(name || '').toLowerCase();
+    if (!key) return null;
+    this.artistAsinCache();
+    const cached = this._artistAsinCache.get(key);
+    if (cached) {
+      const ttl = cached.asin ? lib.ARTIST_ASIN_TTL_MS : lib.ARTIST_ASIN_MISS_TTL_MS;
+      if (Date.now() - cached.at < ttl) return cached.asin;
+      this._artistAsinCache.delete(key);
+    }
+    const spec = lib.amazonArtistSearchUrl(name);
+    if (!spec) return null;
+    const rows = await this.specSearch({
+      url: spec.url,
+      searchText: spec.searchText,
+      specType: 'artist',
+      noun: 'artist match',
+      // The STRICT identity fold: this match decides whose catalogue is read,
+      // so a namesake Amazon ranks first must never answer for the artist
+      // asked about ('Cure' is not 'The Cure').
+      parse: (data) => {
+        const out = lib.artistMatchFromGqlSearch(data, name, { strict: true });
+        return { rows: out.artist ? [out.artist] : [], envelope: out.envelope };
+      }
+    });
+    const hit = (rows && rows[0]) || null;
+    const asin = (hit && hit.asin) || null;
+    this.rememberArtistAsin(key, asin);
+    return asin;
+  },
+
+  topSongsCache: function () {
+    if (!this._topSongsCache) this._topSongsCache = new Map();
+    return this._topSongsCache;
+  },
+
+  // Bounded like every other per-session cache here: the oldest entry goes.
+  rememberTopSongs: function (asin, rows, complete = false) {
+    const lib = this.requireLib();
+    const cache = this.topSongsCache();
+    cache.delete(asin);
+    cache.set(asin, { rows: Array.isArray(rows) ? rows : [], complete: complete === true, fetchedAt: Date.now() });
+    while (cache.size > lib.TOP_SONGS_CACHE_MAX) {
+      const oldest = cache.keys().next();
+      if (oldest.done) break;
+      cache.delete(oldest.value);
+    }
+  },
+
+  artistAsinCache: function () {
+    if (!this._artistAsinCache) this._artistAsinCache = new Map();
+    return this._artistAsinCache;
+  },
+
+  rememberArtistAsin: function (key, asin) {
+    const lib = this.requireLib();
+    const cache = this.artistAsinCache();
+    cache.delete(key);
+    cache.set(key, { asin: asin || null, at: Date.now() });
+    while (cache.size > lib.ARTIST_ASIN_CACHE_MAX) {
+      const oldest = cache.keys().next();
+      if (oldest.done) break;
+      cache.delete(oldest.value);
+    }
+  },
+
+  // An artist's popular songs: the warm template first (no page load), and on
+  // any template miss the queued page flow, whose capture re-mints it — the
+  // spec-search runner's shape, and its lane (BACKGROUND: a Play on an artist
+  // page is speculative next to a playlist the user opened).
+  topSongs: async function (asin, limit) {
+    const lib = this.requireLib();
+    const queuedAt = Date.now();
+    // The #1135 staleness budget, the one the artist-image and album jobs
+    // carry: Spinoff's top-up asks a similar-artist set's worth of artists at
+    // once (lib/spinoff-pool.js → askEach), so on a cold view one top-up can
+    // queue more page loads than its own 8s step allows — and every one of
+    // them is thrown away if an earlier plug-in already filled the pool.
+    const stale = () => Date.now() - queuedAt > lib.ALBUM_JOB_STALE_MS;
+    const fast = await this.tryTopSongsReplay(asin, limit);
+    if (fast !== null) return fast;
+    const run = this.enqueuePageFlow(async () => {
+      // The page flow that ran while this one waited may have minted a
+      // template — one refresh serves every ask queued behind it.
+      const warmed = await this.tryTopSongsReplay(asin, limit);
+      if (warmed !== null) return warmed;
+      if (stale()) {
+        console.log('[Amazon] top tracks for ' + asin + ' skipped: queued past the ' + lib.ALBUM_JOB_STALE_MS + 'ms catalog budget — the caller already moved on');
+        return null;
+      }
+      return this.topSongsPageFlow(asin, limit);
+    });
+    return run;
+  },
+
+  // topSongs' fast path: replay the cached TopSongsPage with the artist, page
+  // size and cursor patched, from the still-warm view. Returns the rows, or
+  // null for ANY template miss (none, stale, cold/parked view, a wall URL, a
+  // replay error, a response that isn't the connection) — the caller then runs
+  // the page flow, which makes the structural call with a fresh capture. A
+  // wall URL is a MISS and never a throw: a token-refresh redirect can park
+  // the view on a wall with a LIVE session, and a throw here would block the
+  // very page flow that navigates it off.
+  tryTopSongsReplay: async function (asin, limit) {
+    const lib = this.requireLib();
+    const template = this._topSongsTemplate;
+    if (!lib.specTemplateIsFresh(template, Date.now())) return null;
+    const state = await this.sessionState();
+    if (!state) return null;
+    // The generation check inside sessionState may have dropped the template
+    // (a sign-out the plugin cannot see the event of): a template replaced
+    // meanwhile is simply a miss.
+    if (this._topSongsTemplate !== template) return null;
+    const href = state.url;
+    if (!href || !lib.isAmazonMusicPage(href)) return null;
+    if (lib.pageBlocksPlayback(href)) {
+      console.warn('[Amazon] top tracks replay blocked: ' + href + '; the page flow will navigate it off');
+      return null;
+    }
+    try {
+      return await this.walkTopSongs(template, asin, limit);
+    } catch (error) {
+      // A busy gate is a miss that KEEPS the template (the M5 rule): the page
+      // flow queues behind the same navigation anyway.
+      if (error && error.busy) return null;
+      console.warn('[Amazon] top tracks walk failed (' + ((error && error.message) || error) + '); refreshing via a page load');
+      if (this._topSongsTemplate === template) this._topSongsTemplate = null;
+      return null;
+    }
+  },
+
+  // The connection walk: ask for the caller's limit on the first page (the
+  // page itself asks for 20; firstLimit is honored well past that, but a
+  // paged answer keeps one request from carrying a list nobody asked for) and
+  // follow pageInfo.token as the afterCursor until the list runs out, the
+  // cursor repeats (no advance), the page cap is hit or the limit is met.
+  // Throws plain Errors for a replay failure and for a non-connection
+  // response; the callers decide which of those is a drop-the-template miss
+  // and which is structural.
+  walkTopSongs: async function (template, asin, limit) {
+    const lib = this.requireLib();
+    const wanted = Math.max(1, Math.min(Number(limit) || lib.TOP_SONGS_DEFAULT_LIMIT, lib.TOP_SONGS_MAX_LIMIT));
+    // The page's own page size is 20; asking for at least that keeps a single
+    // request for the app's usual 10 (and its 20) instead of paging for them.
+    const firstLimit = Math.max(20, Math.min(wanted, lib.TOP_SONGS_MAX_LIMIT));
+    const rows = [];
+    let cursor = null;
+    // Whether the walk ran the connection out (no next cursor): only then is
+    // "what came back" the whole list, which is what lets a short or empty
+    // answer be cached as final (topSongs' cache rule).
+    let complete = false;
+    for (let i = 0; i < lib.TOP_SONGS_MAX_PAGES; i++) {
+      const body = lib.topSongsBodyWithVars(template.body, { artistAsin: asin, firstLimit, afterCursor: cursor });
+      // The shared patient replay: the bounded busy-gate backoff every flow
+      // here rides (a concurrent navigation holds the host's readers/writer
+      // gate), and the errors-with-no-data rule as the same error class.
+      const outcome = await this.replayGqlPatiently(template, body);
+      if (outcome.error) {
+        const err = new Error(outcome.error);
+        if (outcome.error === 'busy') err.busy = true;
+        throw err;
+      }
+      const page = lib.topSongsFromGql(outcome.data);
+      if (!page.envelope) throw new Error('top songs response was not the expected connection');
+      rows.push(...page.tracks);
+      if (rows.length >= wanted) break;
+      if (!page.nextCursor) {
+        // The connection's own end. A page that came back with `tracks: null`
+        // MID-walk also has no cursor, but it is not the list running out —
+        // only a null on the first page means "this artist has none".
+        complete = !page.empty || i === 0;
+        break;
+      }
+      // A cursor repeated is the no-advance guard, NOT completeness: the
+      // server said more exist and then refused to advance, so this answer is
+      // a short page and must not be cached as the whole list.
+      if (page.nextCursor === cursor) break;
+      cursor = page.nextCursor;
+    }
+    return { rows, complete };
+  },
+
+  // One row of the capability's answer, from a parsed TopSongsPage track.
+  // The contract's fields (resolver-loader.js getArtistTopTracks, and
+  // findArtistTopTracks maps title, artist, album, duration, listens, mbid and
+  // attaches `source` under this plug-in's id), so both the cached read and a
+  // cold one answer the same shape.
+  //
+  // `duration` is deliberately absent: these nodes carry no length at all (a
+  // search's edges do, in SECONDS — not this contract's ms), so there is
+  // nothing to report, and a blank length the playbar repairs beats a wrong
+  // one. `listens` is absent for the same reason (Amazon ranks the list but
+  // publishes no counts on it), and `mbid` because Amazon's ids are ASINs.
+  //
+  // `source` is the row's own source record when this account can play it
+  // (playableTopSongSources): the app then plays from Amazon without a
+  // resolution pass, and its absence is the honest answer for an account that
+  // can't (a Prime account's unbought rows), not a claim.
+  topSongsContractRow: function (track, source = null) {
+    const row = { title: track.title, artist: track.artist, album: track.album || '' };
+    if (source) row.source = source;
+    return row;
+  },
+
+  // Which of an artist's popular songs this account can play from Amazon RIGHT
+  // NOW, as each row's source record (a Map by ASIN).
+  //
+  // The plan's own rule decides, never a guess: on Music Unlimited every row
+  // (the plan plays the catalogue), and off it only the account's bought
+  // tracks — read from the plug-in's OWN purchases list, never from the node's
+  // `purchaseContext.isPurchased`, which reads false even for bought tracks
+  // (#1494's finding: Amazon's search never says what the account owns). A
+  // purchases read that fails attaches NO source at all: the rows stay plain
+  // rows the app resolves per track, which is exactly what happened on Prime
+  // before a list existed, and never a promise this plug-in can't keep ("a
+  // source on a row is a promise this plug-in plays it", the loves rule).
+  //
+  // The record is the shape the app's own resolution would have stored — the
+  // resolver's row plus `confidence` (1.0 is a direct-ID match; 0.95 is
+  // artist+title validated, which is what an entry in the service's own
+  // ranked list is, and the floor the source icons dim below, so these never
+  // render dimmed). `duration: 0` means UNKNOWN here, exactly as a search row
+  // does: the engine reads the real length as it plays.
+  playableTopSongSources: async function (rows) {
+    const lib = this.requireLib();
+    const list = Array.isArray(rows) ? rows : [];
+    const out = new Map();
+    if (!list.length) return out;
+    let plan = null;
+    try {
+      plan = await this.getPlan();
+    } catch (error) {
+      // A plan that can't be read is not a licence to promise plays: no
+      // sources, the rows resolve per track.
+      console.warn('[Amazon] top tracks: plan read failed (' + ((error && error.code) || (error && error.message) || error) + '); attaching no sources');
+      return out;
+    }
+    let owned = null;
+    if (plan !== 'unlimited') {
+      // The loves flow's remembered failure (PLAN_UNKNOWN_TTL_MS): a read that
+      // just failed is not retried for every Play, let alone for each of
+      // Spinoff's top-ups — that queue is the same page-flow chain a play
+      // waits on.
+      const failedAt = this._topSongsOwnedFailedAt;
+      if (failedAt != null && Date.now() - failedAt < lib.PLAN_UNKNOWN_TTL_MS) {
+        owned = new Set();
+      } else {
+        try {
+          owned = (await this.getOwnedTracks()).byAsin;
+          this._topSongsOwnedFailedAt = null;
+        } catch (error) {
+          this._topSongsOwnedFailedAt = Date.now();
+          console.warn('[Amazon] top tracks: purchases read failed (' + ((error && error.code) || (error && error.message) || error) + '), so no row carries an Amazon source for ' + Math.round(lib.PLAN_UNKNOWN_TTL_MS / 1000) + 's');
+          return out;
+        }
+      }
+    }
+    for (const t of list) {
+      if (!t || !t.asin) continue;
+      if (owned && !owned.has(t.asin)) continue;
+      out.set(t.asin, {
+        id: 'amazonmusic-' + t.asin,
+        title: t.title,
+        artist: t.artist,
+        album: t.album || '',
+        duration: 0,
+        sources: ['amazonmusic'],
+        amazonAsin: t.asin,
+        albumAsin: t.albumAsin || null,
+        albumArt: t.albumArt || null,
+        explicit: !!t.explicit,
+        confidence: 0.95
+      });
+    }
+    return out;
+  },
+
+  // The queued page flow behind topSongs: load the artist's popular-songs page
+  // through the bridge with the capture window inside the load, take the
+  // page's OWN TopSongsPage request (the freshest csrf-ts among them — the
+  // operation's variables are constant, so our own concurrent replay echoes in
+  // byte-identical and its session-aged headers must never be re-certified;
+  // an echo never mints), mint the template, and walk it. The page loads this
+  // route through the shared load chain, so it serializes with every other
+  // flow on the one hidden view.
+  topSongsPageFlow: async function (asin, limit) {
+    const lib = this.requireLib();
+    const ws = this.hostBridge('webSession');
+    if (!ws) throw lib.notReady('not-ready', 'Amazon webSession bridge not available');
+    const url = lib.amazonTopSongsUrl(asin);
+    if (!url) throw lib.notReady('not-ready', 'Not an Amazon artist id');
+    const load = await ws.load(lib.SESSION, url, {
+      capture: {
+        urlPrefixes: [lib.GQL_URL + '*'],
+        quietMs: lib.PAGE_CAPTURE_QUIET_MS,
+        budgetMs: lib.PAGE_CAPTURE_BUDGET_MS
+      }
+    });
+    if (!load || !load.success) {
+      // A refused load: 'load-failed' (the page never finished), 'superseded'
+      // (a sign-out cleared the session mid-load), 'not-ready' (no host
+      // window). Transient/wiring classes, never a miss and never a sign-in
+      // prompt.
+      throw lib.notReady((load && load.reason) || 'load-failed', (load && load.error) || 'Amazon artist page did not finish loading');
+    }
+    // The after-load URL re-check: a genuinely dead session is caught
+    // mid-flight (the page redirected to a sign-in wall while it loaded).
+    if (lib.pageBlocksPlayback(load.finalUrl)) {
+      console.warn('[Amazon] top tracks blocked: ' + load.finalUrl);
+      throw lib.notReady('not-signed-in', 'Choose an Amazon Music profile');
+    }
+    const captured = (load.captures || []).filter(r => r.headers && !r.echo);
+    let entry = null;
+    let request = null;
+    let bestTs = -1;
+    for (const r of captured) {
+      const req = lib.amazonTopSongsRequest([r.body], asin);
+      if (!req) continue;
+      const ts = Number(r.headers['csrf-ts'] || r.headers['Csrf-ts']) || 0;
+      if (ts >= bestTs) { bestTs = ts; entry = r; request = req; }
+    }
+    if (!entry || !request) {
+      // The page loaded but never ran its top-songs read: a hornet rename (or
+      // an SPA failure). Log what it did fire — from the UNFILTERED captures,
+      // echoes included — so a rename reads as a rename instead of a silent
+      // run of empty lists.
+      const ops = lib.capturedOperationNames((load.captures || []).map(r => r.body)).join(', ') || 'none';
+      console.warn('[Amazon] ' + url + ' never fired ' + lib.TOP_SONGS_OP + ' for ' + asin + '; gql operations seen: ' + ops);
+      throw lib.notReady('not-ready', 'Amazon artist page never issued its top songs query');
+    }
+    const template = lib.makeSpecSearchTemplate({ url: entry.url, headers: entry.headers, body: request, capturedAt: Date.now() });
+    if (!template) throw lib.notReady('not-ready', 'Amazon artist page capture could not build a template');
+    this._topSongsTemplate = template;
+    try {
+      return await this.walkTopSongs(template, asin, limit);
+    } catch (error) {
+      console.warn('[Amazon] top tracks walk failed after a fresh capture: ' + ((error && error.message) || error));
+      throw lib.notReady('not-ready', 'Amazon top songs response was not the expected shape');
     }
   },
 
@@ -6116,19 +7002,27 @@ module.exports = {
       if (/^\s*recently played\s*$/i.test(String(s.title || ''))) return 'personal';
       return 'editorial';
     };
-    // The artist a "by artist" shelf is seeded on: the one artist every
-    // album shares (trimmed, case-insensitive, first spelling). Never read
-    // from the shelf title; mixed or blank artists give no seed and the row
-    // title falls back.
+    // The artist a "by artist" shelf is seeded on: the one every album's
+    // credit has, alone or with others (one "FIDLAR, Wavves" among ten
+    // FIDLAR albums used to leave the shelf with no name). Amazon joins a
+    // joint credit with ", ", so this is the longest run of the first credit's
+    // parts found in every other one: whole parts, so "Beach" is not in
+    // "Beach House", and the longest, so "Tyler, The Creator" stays whole.
+    // Case-insensitive, the first credit's spelling. Never read from the shelf
+    // title; mixed or blank artists give no seed and the row title falls back.
     const seedArtistOf = (items) => {
-      let seed = null;
-      for (let i = 0; i < items.length; i++) {
-        const a = items[i] && typeof items[i].artist === 'string' ? items[i].artist.trim() : '';
-        if (!a) return undefined;
-        if (seed === null) seed = a;
-        else if (seed.toLowerCase() !== a.toLowerCase()) return undefined;
+      const credits = items.map((item) => (item && typeof item.artist === 'string' ? item.artist.trim() : '').split(/\s*,\s*/));
+      if (!credits.length || credits.some((parts) => !parts[0])) return undefined;
+      const key = (parts) => ',' + parts.join(',').toLowerCase() + ',';
+      const keys = credits.map(key);
+      const first = credits[0];
+      for (let size = first.length; size > 0; size--) {
+        for (let at = 0; at + size <= first.length; at++) {
+          const run = first.slice(at, at + size);
+          if (keys.every((k) => k.includes(key(run)))) return run.join(', ');
+        }
       }
-      return seed === null ? undefined : seed;
+      return undefined;
     };
     return (sections || [])
       .filter((s) => s && Array.isArray(s.items) && s.items.length > 0 && !isFeatured(s))

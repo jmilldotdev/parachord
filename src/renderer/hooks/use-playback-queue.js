@@ -28,6 +28,7 @@
 // earlier changes NOTHING about what it keys on.
 
 const { markOffLap, withoutLapMark, normalizeRepeatMode, trackBehindPlaceholder } = require('../lib/playback-helpers');
+const { resumeTracks } = require('../lib/recent-contexts');
 
 function usePlaybackQueue({
   cacheLoaded,
@@ -254,10 +255,20 @@ function usePlaybackQueue({
     setCurrentQueue(prev => [...prev, ...taggedTracks]);
   };
 
-  // Helper to play a collection of tracks, respecting shuffle mode
-  // If shuffle is on, picks a random first track and shuffles the rest
-  const playTrackCollection = (tracks, context = null) => {
-    if (!tracks || tracks.length === 0) return;
+  // Play a list from the top with no track picked (Play on a playlist, an
+  // album, an artist's or a listener's top tracks), respecting shuffle mode:
+  // with shuffle on it starts on a random track and shuffles every other one
+  // behind it, the ones before it included (#1761; mobile's PLAY_ALL_START).
+  // Every such Play comes through here: a handler that plays tracks[0] and
+  // shuffles only the rest always starts on track 1. Clicking a track row is
+  // a different path (setQueueWithContext without respectShuffle). Returns
+  // the index of the track it started on, or -1 for an empty list.
+  // `resume`: an unfinished entry of the recently played record (Home's Jump
+  // back in, #1768); the list picks up where it was left (resumeTracks: from
+  // the resume point on, or with shuffle on every track not yet played).
+  const playTrackCollection = (tracks, context = null, { resume = null } = {}) => {
+    if (resume) tracks = resumeTracks(tracks, resume, { shuffle: !!shuffleModeRef.current });
+    if (!tracks || tracks.length === 0) return -1;
     startNewLap();
 
     let tracksToPlay = tracks.map(track => withoutLapMark(track));
@@ -272,14 +283,19 @@ function usePlaybackQueue({
 
     let firstTrack;
     let remainingTracks;
+    let startIndex = 0;
 
     if (shuffleModeRef.current && tracksToPlay.length > 1) {
       // Shuffle mode: pick random first track, shuffle the rest
       const randomIndex = Math.floor(Math.random() * tracksToPlay.length);
+      startIndex = randomIndex;
       firstTrack = tracksToPlay[randomIndex];
 
       // Get remaining tracks (excluding the randomly picked one)
       const remaining = [...tracksToPlay.slice(0, randomIndex), ...tracksToPlay.slice(randomIndex + 1)];
+      // The list's own order minus the playing track, for turning shuffle
+      // off (taken before the shuffle below reorders `remaining` in place).
+      originalQueueRef.current = [...remaining];
 
       // Fisher-Yates shuffle the remaining tracks
       for (let i = remaining.length - 1; i > 0; i--) {
@@ -287,9 +303,6 @@ function usePlaybackQueue({
         [remaining[i], remaining[j]] = [remaining[j], remaining[i]];
       }
       remainingTracks = remaining;
-
-      // Store original order for unshuffle
-      originalQueueRef.current = tracksToPlay.slice(1); // Original order minus first
       console.log('🔀 Shuffle ON - playing random track first, queue shuffled');
     } else {
       // Normal mode: play first track, queue rest in order
@@ -303,6 +316,7 @@ function usePlaybackQueue({
       setPlaybackContext(context);
     }
     handlePlayRef.current(firstTrack);
+    return startIndex;
   };
 
   const addToQueue = (tracks, context = null, options = {}) => {

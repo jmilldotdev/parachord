@@ -16,19 +16,21 @@
 // getGeneratedMusicKitToken() (the token cluster stays in main.js). Everything
 // else moved verbatim.
 //
-// Tombstones is imported directly (pure sync-engine module); writeCollectionAtomic
+// Tombstones is imported directly (pure sync-engine module); the
+// collection.json writer (updateCollectionFile, main-process/collection-file.js)
 // is injected (shared with other main.js callers). Tests drive the handlers
 // with fakes (tests/main-process/sync-start-ipc.test.js).
 
 const path = require('path');
 const Tombstones = require('../../sync-engine/tombstones');
-const { flagDeadMirrors } = require('../../sync-engine/dead-mirrors');
+const { flagDeadMirrors, clearReturnedMirrors } = require('../../sync-engine/dead-mirrors');
 const { detachMissingSources } = require('../../sync-engine/missing-sources');
 const { keepDroppedLinks } = require('../../sync-engine/playlist-save-guard');
 const { remoteUpdateAction, hasRealLocalEdits, applyPulledTracks, keepEditsMadeDuringPull, tracksFingerprint, seedTracksFingerprint, isHostedXspf } = require('../../sync-engine/auto-pull');
 const { stableCreatedAt } = require('../../sync-engine/created-at');
 const { planPlaylistCycle } = require('../../sync-engine/playlist-cycle');
 const { findCopyOwner, copiesToMark } = require('../../sync-engine/playlist-copies');
+const { collectionChanges, applyCollectionChanges, countChanges } = require('../../sync-engine/collection-changes');
 
 // The most copies sync:start marks with their source in one sync (#1707).
 const MARK_COPIES_PER_SYNC = 10;
@@ -40,11 +42,12 @@ function registerSyncStartIpc({
   app,
   ensureValidSpotifyToken,
   getGeneratedMusicKitToken,
-  writeCollectionAtomic,
+  updateCollectionFile,
   getSyncLinks,
   setSyncLink = () => {},
   legacyPlaylistSyncEnabled,
   getChannelOverride,
+  isWritesPaused = () => false,
 }) {
 // Track active sync operations
 const activeSyncs = new Map();
@@ -141,6 +144,9 @@ ipcMain.handle('sync:check-auth', async (event, providerId) => {
 });
 
 ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
+  if (isWritesPaused()) {
+    return { success: false, cancelled: true, error: 'restore_in_progress' };
+  }
   const provider = SyncEngine.getProvider(providerId);
   if (!provider) {
     return { success: false, error: 'Provider not found' };
@@ -231,7 +237,7 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
   // partial local_playlists updates), and return a `cancelled: true` result.
   // The wizard's manual sync path is not affected — the renderer only sends
   // cancel for syncs it started via `runBackgroundSync`.
-  const isCancelled = () => !!activeSyncs.get(providerId)?.cancelled;
+  const isCancelled = () => Boolean(activeSyncs.get(providerId)?.cancelled || isWritesPaused());
 
   const fsPromises = require('fs').promises;
 
@@ -245,10 +251,25 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
     // Build a "save-partial-and-return" helper that runs collection.json
     // write + lastSyncAt bump + result construction. Called from every
     // cancellation point so partial progress is durable.
+    // What the sync changed, applied to collection.json as it is now, not
+    // written over it (#1816): anything saved while the sync ran stays.
+    // `readCollection` is what the sync read; the renderer gets the same
+    // changes and applies them to what's on screen.
+    const saveSyncResult = async (collectionState) => {
+      const changes = collectionChanges(readCollection, collectionState);
+      await updateCollectionFile(collectionPath, current =>
+        (current ? applyCollectionChanges(current, changes).collection : collectionState));
+      return countChanges(changes) > 0 ? changes : null;
+    };
+
     const finalizeCancelled = async (collectionState, resultsState) => {
+      if (isWritesPaused()) {
+        return { success: false, cancelled: true, error: 'restore_in_progress' };
+      }
+      let changes = null;
       try {
         sendProgress({ phase: 'cancelled', message: 'Sync cancelled' });
-        await writeCollectionAtomic(collectionPath, collectionState);
+        changes = await saveSyncResult(collectionState);
       } catch (err) {
         console.warn(`[Sync] Cancellation save failed for ${providerId}:`, err.message);
       }
@@ -261,36 +282,40 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
         lastSyncAt: Date.now()
       };
       store.set('resolver_sync_settings', partialSyncSettings);
-      const hasChanges = Object.values(resultsState).some(r =>
-        r && ((r.added || 0) > 0 || (r.removed || 0) > 0 || (r.updated || 0) > 0 || (r.merged || 0) > 0)
-      );
       console.log(`[Sync] ${providerId} cancelled — partial progress saved`);
       return {
         success: true,
         cancelled: true,
         results: resultsState,
-        collection: hasChanges ? collectionState : null
+        changes
       };
     };
     let collection;
+    let readCollection = { tracks: [], albums: [], artists: [] };
     try {
       const content = await fsPromises.readFile(collectionPath, 'utf8');
       collection = JSON.parse(content);
+      // A second copy: the engine's merge may change the rows it's given.
+      readCollection = JSON.parse(content);
       console.log(`[Sync] Loaded collection: ${collection.tracks?.length || 0} tracks, ${collection.albums?.length || 0} albums, ${collection.artists?.length || 0} artists`);
     } catch {
       collection = { tracks: [], albums: [], artists: [] };
       console.log('[Sync] No existing collection, starting fresh');
     }
 
-    // Tombstone filter (parachord#864) — drops remote tracks the user
-    // previously removed from Collection, so the diff doesn't see them
-    // as toAdd and silently undo the removal. Each filter hit also
-    // re-arms the tombstone's TTL inside the helper. Only wired for
-    // tracks today (album-level tombstones tracked separately).
-    const filterTrackTombstones = (remoteItems) => {
-      const { filtered, dropped } = Tombstones.filterRemoteByTombstones(store, remoteItems, providerId);
+    // Tombstone filter (parachord#864; albums and artists #1815) — drops
+    // remote items the user previously removed from Collection, so the diff
+    // doesn't see them as toAdd and silently undo the removal. Each filter
+    // hit also re-arms the tombstone's TTL inside the helper. Matches the
+    // provider's own id too (nativeIdKey): removals are tombstoned by it, and
+    // Apple Music's externalId is a library id, not that catalog id.
+    const tombstoneFilter = (kind) => (remoteItems) => {
+      if (isWritesPaused()) return remoteItems;
+      const { filtered, dropped } = Tombstones.forKind(kind).filterRemoteByTombstones(
+        store, remoteItems, providerId, Date.now(), { nativeIdKey: provider.nativeIdKey }
+      );
       if (dropped > 0) {
-        console.log(`[Sync] Tombstone filter dropped ${dropped} re-import attempt(s) for ${providerId}`);
+        console.log(`[Sync] Tombstone filter dropped ${dropped} re-import attempt(s) of ${kind} for ${providerId}`);
       }
       return filtered;
     };
@@ -307,7 +332,7 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
         (p) => sendProgress({ phase: 'fetching', type: 'tracks', ...p }),
         refreshToken,
         isCancelled,  // parachord#820: poll between paginated pages
-        { filterRemote: filterTrackTombstones }  // parachord#864
+        { filterRemote: tombstoneFilter('tracks') }  // parachord#864
       );
       console.log(`[Sync] Track sync complete. Output: ${trackResult.data.length} tracks. Stats:`, trackResult.stats);
       collection.tracks = trackResult.data;
@@ -329,7 +354,8 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
         collection.albums || [],
         (p) => sendProgress({ phase: 'fetching', type: 'albums', ...p }),
         refreshToken,
-        isCancelled
+        isCancelled,
+        { filterRemote: tombstoneFilter('albums') }  // #1815
       );
       console.log(`[Sync] Album sync complete. Output: ${albumResult.data.length} albums. Stats:`, albumResult.stats);
       collection.albums = albumResult.data;
@@ -351,7 +377,8 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
         collection.artists || [],
         (p) => sendProgress({ phase: 'fetching', type: 'artists', ...p }),
         refreshToken,
-        isCancelled
+        isCancelled,
+        { filterRemote: tombstoneFilter('artists') }  // #1815
       );
       console.log(`[Sync] Artist sync complete. Output: ${artistResult.data.length} artists. Stats:`, artistResult.stats);
       collection.artists = artistResult.data;
@@ -492,6 +519,9 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
         // every selected playlist; deferring it to the next non-cancelled
         // sync is safer than clearing based on a partial iteration.
         if (isCancelled()) {
+          if (isWritesPaused()) {
+            return { success: false, cancelled: true, error: 'restore_in_progress' };
+          }
           store.set('local_playlists', keepEditsSinceRead(currentPlaylists, new Map((store.get('local_playlists') || []).map(p => [p.id, p]))));
           results.playlists = { added: playlistsAdded, updated: playlistsUpdated, failed: playlistsFailed, cancelled: true, processedCount: i };
           console.log(`[Sync] ${providerId} playlist sync cancelled at ${i}/${selectedRemote.length} — partial progress saved`);
@@ -536,6 +566,9 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
                 },
               },
             };
+            if (isWritesPaused()) {
+              return { success: false, cancelled: true, error: 'restore_in_progress' };
+            }
             setSyncLink(copyOwner.id, providerId, remotePlaylist.externalId);
             importLinkByExternalId.set(remotePlaylist.externalId, copyOwner.id);
             playlistsUpdated++;
@@ -946,7 +979,10 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
 
       // Flag mirrors deleted on the provider. Without this only a push notices,
       // and an unedited playlist never pushes (parachord#1269).
-      const { playlists: playlistsToSave } = await flagDeadMirrors(currentPlaylists, remotePlaylists, provider, {
+      // One the provider lists again is unflagged first (parachord#1719).
+      const returned = clearReturnedMirrors(currentPlaylists, providerId, remotePlaylists);
+      if (returned.cleared) console.log(`[Sync] ${returned.cleared} ${providerId} mirror(s) marked deleted are in its list again; unmarked`);
+      const { playlists: playlistsToSave } = await flagDeadMirrors(returned.playlists, remotePlaylists, provider, {
         providerId,
         token,
         isCancelled,
@@ -956,6 +992,9 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
       // This pull read local_playlists when it started; a push loop may have
       // written a link since. Keep any such link rather than saving over it
       // (sync-engine/playlist-save-guard.js).
+      if (isWritesPaused()) {
+        return { success: false, cancelled: true, error: 'restore_in_progress' };
+      }
       const latestById = new Map((store.get('local_playlists') || []).map(p => [p.id, p]));
       const linksNow = getSyncLinks();
       // A playlist pulled above that was edited before this write keeps the
@@ -967,10 +1006,18 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
       console.log(`[Sync] Playlists synced: ${playlistsAdded} added, ${playlistsUpdated} updated${playlistsFailed > 0 ? `, ${playlistsFailed} failed` : ''}`);
     }
 
+    if (isWritesPaused()) {
+      return { success: false, cancelled: true, error: 'restore_in_progress' };
+    }
+
     // Save collection
     sendProgress({ phase: 'saving', message: 'Saving collection...' });
     console.log(`[Sync] Saving collection: ${collection.tracks?.length || 0} tracks, ${collection.albums?.length || 0} albums, ${collection.artists?.length || 0} artists`);
-    await writeCollectionAtomic(collectionPath, collection);
+    const changes = await saveSyncResult(collection);
+
+    if (isWritesPaused()) {
+      return { success: false, cancelled: true, error: 'restore_in_progress' };
+    }
 
     // Update sync settings with last sync time
     const syncSettings = store.get('resolver_sync_settings') || {};
@@ -982,15 +1029,11 @@ ipcMain.handle('sync:start', async (event, providerId, options = {}) => {
 
     sendProgress({ phase: 'complete', message: 'Sync complete!' });
 
-    // Only send the full collection back to the renderer if there were
-    // meaningful changes (adds, removes, updates). For no-op syncs where
-    // everything is unchanged, skip the expensive IPC serialisation of
-    // the entire collection — the data is already saved to disk above.
-    const hasChanges = Object.values(results).some(r =>
-      r && ((r.added || 0) > 0 || (r.removed || 0) > 0 || (r.updated || 0) > 0 || (r.merged || 0) > 0)
-    );
-
-    return { success: true, results, collection: hasChanges ? collection : null };
+    // The renderer gets what changed, not the whole collection (#1816): it
+    // applies the changes to what's on screen, which can hold saves made
+    // since the sync read the file. null when nothing changed, not even a
+    // row's syncedAt.
+    return { success: true, results, changes };
   } catch (error) {
     console.error(`❌ Sync error for ${providerId}:`, error);
     sendProgress({ phase: 'error', message: error.message });

@@ -7,6 +7,7 @@
  */
 
 const { isFoundSource, isPlayableSource } = require('./playable-source');
+const { sourceBlockId } = require('./bad-match-report');
 
 const unsupportedAudioMessage = (ext) => {
   const e = (ext || '').toLowerCase();
@@ -34,9 +35,15 @@ function dropSubsonicSecrets(record) {
 };
 
 function playbackDurationSeconds(source, track) {
-  const direct = Number(source && source.duration) || Number(track && track.duration) || 0;
+  const sDur = Number(source && source.duration);
+  const tDur = Number(track && track.duration);
+  const direct = (Number.isFinite(sDur) && sDur > 0 ? sDur : 0)
+    || (Number.isFinite(tDur) && tDur > 0 ? tDur : 0);
   if (direct > 0) return direct;
-  const length = Number(track && track.length) || Number(source && source.length) || 0;
+  const tLen = Number(track && track.length);
+  const sLen = Number(source && source.length);
+  const length = (Number.isFinite(tLen) && tLen > 0 ? tLen : 0)
+    || (Number.isFinite(sLen) && sLen > 0 ? sLen : 0);
   return length > 0 ? Math.max(1, Math.round(length / 1000)) : 0;
 }
 
@@ -116,10 +123,77 @@ function recheckedSources(cachedSources, answered) {
   return out;
 }
 
+// What names a found source: the id the app knows it by — `sourceBlockId`
+// (`lib/bad-match-report.js`), the same id the blocklist and source selection
+// compare: a service's own track id, an id field, a URL, a local path. A
+// source none of those name falls back to the fields that name the song. '' for
+// a no-match sentinel (not a source at all) or a source with no identity.
+function sourceIdentity(source) {
+  if (!isFoundSource(source)) return '';
+  const id = sourceBlockId(source);
+  if (id !== undefined && id !== null && String(id) !== '') return String(id);
+  if (!source.title) return '';
+  return JSON.stringify([source.title, source.artist || '', source.album || '']);
+}
+
+// Whether an update REPLACES a track's saved source for one plug-in: nothing
+// saved for it, or the plug-in now names a different source — a re-indexed
+// library's new song id (2026-12-16). A no-match sentinel never replaces a
+// saved source: a service that answered "no match" this time does not overrule
+// a source the track (and the user) already has. The Collection and playlist
+// flushers used to only ADD a plug-in that was absent, so a fresh answer for a
+// plug-in that already had a (dead) source was silently dropped and the saved
+// row kept the old id forever.
+function replacesSavedSource(savedSource, update) {
+  if (!update) return false;
+  // Nothing saved for that plug-in: the update is added, a no-match answer
+  // included (the entry is what keeps the plug-in from being asked again for
+  // the track).
+  if (!savedSource) return true;
+  const identity = sourceIdentity(update);
+  return !!identity && sourceIdentity(savedSource) !== identity;
+}
+
+// The key a track's one stale-source recovery is remembered under: per track
+// and plug-in, for the session. NOT per dead source id — a plug-in that
+// answers a different id on every call would then be asked again and again,
+// one search and one failed stream per cycle; and a retry that fails must stop
+// at the dialog. Null when there is nothing to ask about: no track id (the
+// sources are keyed by it), or no artist/title to search for.
+function staleSourceAttemptKey(track, owner) {
+  if (!track || !owner || !track.id || !track.artist || !track.title) return null;
+  return `${track.id}|${owner}`;
+}
+
+// The source to play after re-asking a plug-in whose saved source is dead: its
+// answer, but only when that is a playable source other than the one that just
+// failed. Null means there is nothing new to try (the caller stops on the
+// track): an answer that is a no-match sentinel, that is the dead source
+// again, or that has no identity at all.
+function recoveredStreamSource(failedSource, answeredSource) {
+  if (!isPlayableSource(answeredSource)) return null;
+  const identity = sourceIdentity(answeredSource);
+  if (!identity || identity === sourceIdentity(failedSource)) return null;
+  return answeredSource;
+}
+
 function sourcesChangedOnRecheck(cachedSources, freshSources) {
-  // Found sources, purchase-only ones included: those are cached too.
-  const ids = (sources) => JSON.stringify(Object.keys(sources || {}).filter((id) => isFoundSource(sources[id])).sort());
-  return ids(cachedSources) !== ids(freshSources);
+  // Two things are a change: which plug-ins have a found source (purchase-only
+  // ones included, they are cached too), and WHICH source each one holds. The
+  // second is the re-indexed library (2026-12-16): a Subsonic server that
+  // rescans hands every song a new id, so its plug-in answers the same song
+  // under a different id. The resolver set was identical, this read as
+  // "unchanged", the re-check's fresh answer was thrown away and the dead id
+  // was re-stamped for another TTL — the track kept failing every 24 hours it
+  // was looked at, for as long as its row was on screen. Comparing identities
+  // only; a confidence-only difference (the re-check re-scores every source)
+  // is not a change.
+  const found = (sources) => Object.keys(sources || {})
+    .filter((id) => isFoundSource(sources[id]))
+    .sort()
+    .map((id) => id + '=' + sourceIdentity(sources[id]))
+    .join('\n');
+  return found(cachedSources) !== found(freshSources);
 }
 
 // The track a failed play leaves in the playbar for Play to load again
@@ -131,10 +205,18 @@ function sourcesChangedOnRecheck(cachedSources, freshSources) {
 function trackToHoldAfterFailure(track) {
   if (!track || typeof track !== 'object') return null;
   const {
-    _activeResolver, _streamOwner, _spotifyFallback, _appleMusicFallback, status,
+    _activeResolver, _streamOwner, _spotifyFallback, _appleMusicFallback, _fallbackExcluded, _liveResolved, status,
     ...held
   } = track;
   return held;
+}
+
+// What a self-hosted server's dead source reads as, when the track has no other
+// source to play (#1770, #1775): the server answered with an error document
+// rather than audio, which is what a removed song or a rescanned library's new
+// ids look like. The same words on mobile (staleStreamSourceMessage).
+function staleStreamSourceMessage(label) {
+  return `The ${label} server answered without audio. The track may have been removed from the server, or the server may have rescanned its library since this track was saved. If it keeps failing, check the server's details in Settings › Plug-Ins.`;
 }
 
 // Offline, a failed play stops on its track instead of skipping (#1297): the
@@ -144,7 +226,8 @@ function trackToHoldAfterFailure(track) {
 // fetch" (see musicbrainz-fetch.js), and the queue should still move past it.
 // navigator.onLine can say true behind a dead network, so this catches the
 // common case (Wi-Fi off, cable out, Airplane Mode), not every one.
-const OFFLINE_PLAY_MESSAGE = "Couldn't start playing. Check your connection and try again.";
+// The same words as any play that couldn't start (lib/play-failure.js).
+const OFFLINE_PLAY_MESSAGE = require('./play-failure').PLAY_START_FAILED_MESSAGE;
 function isDeviceOffline(nav) {
   return !!nav && nav.onLine === false;
 }
@@ -255,6 +338,171 @@ function nextRepeatMode(mode) {
 // MPRIS LoopStatus, as mpris-player.js passes it: 'none' | 'track' | 'playlist'.
 const repeatModeFromLoop = (loop) => (loop === 'track' ? 'one' : loop === 'playlist' ? 'all' : 'off');
 const loopFromRepeatMode = (mode) => (mode === 'one' ? 'track' : mode === 'all' ? 'playlist' : 'none');
+
+// Resolve an inbound MPRIS seek control ({ action: 'seek', position } from
+// SetPosition or { action: 'seek-relative', delta } from Seek) against the
+// current track's position and duration (both in seconds).
+// Follows MPRIS 2.2 semantics:
+//   - SetPosition: ignore < 0 or > duration (when duration > 0); tolerates up
+//     to 1µs rounding from mpris:length microsecond conversion by clamping to
+//     knownDuration so an exact-end SetPosition(trackId, mpris:length) succeeds.
+//   - Seek: clamp below 0 to 0; seeking strictly beyond duration (> 0) acts
+//     like Next.
+function resolveMprisSeek(event, { position = 0, duration = 0 } = {}) {
+  if (!event || typeof event !== 'object') return null;
+  const knownDuration = typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? duration : 0;
+  if (event.action === 'seek') {
+    if (typeof event.position !== 'number' || !Number.isFinite(event.position) || event.position < 0) return null;
+    if (knownDuration > 0 && event.position > knownDuration) {
+      if (event.position - knownDuration <= 1e-6) return { type: 'seek', position: knownDuration };
+      return null;
+    }
+    return { type: 'seek', position: event.position };
+  }
+  if (event.action === 'seek-relative') {
+    if (typeof event.delta !== 'number' || !Number.isFinite(event.delta)) return null;
+    const base = typeof position === 'number' && Number.isFinite(position) && position >= 0 ? position : 0;
+    const target = base + event.delta;
+    if (knownDuration > 0 && target > knownDuration) return { type: 'next' };
+    return { type: 'seek', position: Math.max(0, target) };
+  }
+  return null;
+}
+
+// Dispatch an inbound MPRIS seek event against the current playback state.
+// Gates out browser-extension and external-browser playback (neither has a
+// seekable engine) and reads duration through playbackDurationSeconds.
+function handleMprisSeekControl(event, {
+  track,
+  position = 0,
+  browserPlaybackActive = false,
+  isExternalPlayback = false,
+  seek,
+  next,
+  syncPosition,
+} = {}) {
+  if (!track || browserPlaybackActive || isExternalPlayback || typeof seek !== 'function') return false;
+  const plan = resolveMprisSeek(event, {
+    position,
+    duration: playbackDurationSeconds(null, track),
+  });
+  if (!plan) return false;
+  if (plan.type === 'next') {
+    if (typeof next === 'function') next();
+    return true;
+  }
+  seek(plan.position);
+  if (typeof syncPosition === 'function') syncPosition(plan.position);
+  return true;
+}
+
+// Minimum gap (seconds) between real playback progress and the renderer's last
+// MPRIS anchor before re-anchoring and emitting Seeked (catches buffer stalls,
+// external Spotify Connect phone seeks, and DJ/MCP seeks without spamming IPC).
+const MPRIS_DRIFT_THRESHOLD_SECONDS = 2;
+
+const mprisTrackKey = (track) => (track ? String(track.id || 'unknown') : null);
+
+// Stateful controller for pushing position anchors to MPRIS:
+//   - Play/pause and same-track metadata refreshes anchor silently
+//     (`{ emitSeeked: false }`), avoiding spurious Seeked signals.
+//   - Explicit seeks (UI slider settle, inbound MPRIS seek) push immediately
+//     with `{ emitSeeked: true }`.
+//   - Live progress ticks compare against the anchored clock and re-anchor
+//     with `{ emitSeeked: true }` only when drift >= driftThresholdSeconds
+//     (e.g. after a buffer stall or an external Spotify Connect seek).
+function createMprisPositionSync({
+  pushPosition,
+  now = Date.now,
+  driftThresholdSeconds = MPRIS_DRIFT_THRESHOLD_SECONDS,
+} = {}) {
+  let trackKey = null;
+  let duration = 0;
+  let position = 0;
+  let timestamp = now();
+  let isPlaying = false;
+
+  const clamp = (pos, dur) => {
+    const safe = typeof pos === 'number' && Number.isFinite(pos) && pos >= 0 ? pos : 0;
+    return dur > 0 ? Math.min(safe, dur) : safe;
+  };
+
+  const push = (pos, opts) => {
+    if (typeof pushPosition === 'function') pushPosition(pos, opts);
+  };
+
+  return {
+    onTrackChange(track) {
+      if (!track) {
+        trackKey = null;
+        duration = 0;
+        position = 0;
+        timestamp = now();
+        isPlaying = false;
+        return;
+      }
+      const nextKey = mprisTrackKey(track);
+      const nextDuration = playbackDurationSeconds(null, track);
+      if (nextKey !== trackKey) {
+        trackKey = nextKey;
+        position = 0;
+        timestamp = now();
+      }
+      duration = nextDuration;
+    },
+
+    onPlaybackStateChange({ track, isPlaying: nextPlaying, position: pos }) {
+      if (!track) {
+        trackKey = null;
+        duration = 0;
+        position = 0;
+        timestamp = now();
+        isPlaying = false;
+        return;
+      }
+      trackKey = mprisTrackKey(track);
+      duration = playbackDurationSeconds(null, track);
+      position = clamp(pos, duration);
+      timestamp = now();
+      isPlaying = !!nextPlaying;
+      push(position, { emitSeeked: false });
+    },
+
+    onExplicitSeek(pos) {
+      if (!trackKey || typeof pos !== 'number' || !Number.isFinite(pos) || pos < 0) return;
+      position = clamp(pos, duration);
+      timestamp = now();
+      push(position, { emitSeeked: true });
+    },
+
+    onProgressTick({
+      track,
+      position: actualPos,
+      isPlaying: playing = false,
+      seeking = false,
+      loading = false,
+      blocked = false,
+    } = {}) {
+      if (seeking || loading || blocked || !track || !trackKey) return false;
+      if (mprisTrackKey(track) !== trackKey) return false;
+      // Ignore ticks while playback state is mid-transition (e.g. pause mutated
+      // isPlayingRef synchronously before onPlaybackStateChange flushes).
+      if (Boolean(playing) !== isPlaying) return false;
+      if (typeof actualPos !== 'number' || !Number.isFinite(actualPos) || actualPos < 0) return false;
+      const currentNow = now();
+      const activeDuration = playbackDurationSeconds(null, track) || duration;
+      const elapsed = isPlaying ? Math.max(0, (currentNow - timestamp) / 1000) : 0;
+      const expected = clamp(position + elapsed, activeDuration);
+      const actual = clamp(actualPos, activeDuration);
+      if (Math.abs(actual - expected) < driftThresholdSeconds) return false;
+      duration = activeDuration;
+      position = actual;
+      timestamp = currentNow;
+      push(position, { emitSeeked: true });
+      return true;
+    },
+  };
+}
 
 // What the queue does when it moves. trigger: 'ended' (the track finished),
 // 'next' (Next, from anywhere) or 'unplayable' (a track that couldn't play
@@ -402,6 +650,10 @@ module.exports = {
   nextRepeatMode,
   repeatModeFromLoop,
   loopFromRepeatMode,
+  resolveMprisSeek,
+  handleMprisSeekControl,
+  MPRIS_DRIFT_THRESHOLD_SECONDS,
+  createMprisPositionSync,
   advanceAction,
   leaveSessionTrigger,
   markOffLap,
@@ -423,6 +675,7 @@ module.exports = {
   previousAction,
   PREVIOUS_RESTART_AFTER_SECONDS,
   trackToHoldAfterFailure,
+  staleStreamSourceMessage,
   OFFLINE_PLAY_MESSAGE,
   isDeviceOffline,
   unsupportedAudioMessage,
@@ -430,6 +683,7 @@ module.exports = {
   playbackDurationSeconds,
   compareCandidateSources,
   playableSourceIds,
-  recheckedSources, sourcesChangedOnRecheck,
+  recheckedSources, sourcesChangedOnRecheck, sourceIdentity, replacesSavedSource,
+  staleSourceAttemptKey, recoveredStreamSource,
   savedPluginConfig,
 };

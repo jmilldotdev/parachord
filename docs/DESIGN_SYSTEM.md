@@ -237,7 +237,7 @@ Components use `React.createElement()` (no JSX) and live in `src/renderer/compon
 | Where a concert's tickets come from | `SellerBadges` | `seller-badges.js` | `sources` (`event.ticketSources`); each seller a `Badge` in its plug-in's colour with its full name |
 | A dialog | `Modal` | `modal.js` | Focus moves in and comes back, Escape and the scrim close it, one title size and three widths. `ConfirmModal` for confirm/cancel (the confirm button named for its action, `destructive` for red); `DontShowAgain` for the checkbox |
 | A panel that slides out beside the sidebar (Add to playlist) | `SidePanel` | `modal.js` | `Modal`'s focus handling and labelling; Escape goes to an inner field first; its scrim can leave the sidebar uncovered |
-| A notice at the top of the playlist page, with actions (send your changes, a conflict, duplicate tracks) | `NoticeBanner` | `notice-banner.js` | `tone`: success, warning or info; `icon`, `title`, `text`, `actions` |
+| A notice at the top of the playlist page, with actions (send your changes, a conflict, duplicate tracks) | `NoticeBanner` | `notice-banner.js` | `tone`: success, warning or info; `icon`, `title`, `text`, `actions`; `flush` drops the outer margin |
 | A success, info or error message | `showToast(message, type, action, options)` | `toast.js` (`ToastRegion`) | Success is a toast, never a dialog |
 | A menu at the pointer whose actions run in the page (the header's Copy link) | `ContextMenu` | `menu.js` | `Menu`'s panel, keys and look at `{ x, y }`, kept inside the window |
 | A menu (right-click or "More") | `Menu`, items from `lib/item-menus.js` | `menu.js` | Portalled, keyboard and typeahead, flips up near the bottom; the dark 12px look. An item's `toggle` puts an on/off switch (a `menuitemcheckbox`) beside it |
@@ -260,7 +260,7 @@ Components use `React.createElement()` (no JSX) and live in `src/renderer/compon
 | A choice shown as a bordered tile (a title and a line under it) | `OptionTile` | `option-tile.js` | `tone: 'danger'` for the destructive choice; `compact` for the album page's edition card |
 | A row in a list you pick from (suggestions, Add to playlist) | `ListRow` | `list-row.js` | `size`, `divider`, `state`: `added` / `drop` / `current` |
 | A cover's hover actions (Add to playlist, Play, Add to queue) | `ArtOverlay` + `useReveal` | `card-art.js` | Shown on hover and keyboard focus. Without `shown`, CSS reveals it (`.card-actions`) for a card drawn in a list. `ArtBox` is the square art (cover, mosaic or placeholder, reporting a dead cover) |
-| A track list row | `TrackRow` | `track-lists.js` | number · title · artist · `cells` · source icons · `duration` (the last column, the icons right up against it). `lead` (edit-mode handles), `showArtist`, `resolving`, `dimResolving`; `sources.looking` (track id → services still being asked) draws one grey shimmer square after a playable row's icons, which gives way first when the row is short of room; `onPlay(resolverId?)` covers the row and each icon |
+| A track list row | `TrackRow` | `track-lists.js` | number · title · artist · `cells` · source icons · `duration` (the last column, the icons right up against it). `lead` (edit-mode handles), `showArtist`, `resolving`, `dimResolving`; `sources.looking` (track id → `{ count, found }`, a lookup still running) draws what it has found so far and one grey shimmer square after the icons, cut off first when the row is short of room; icons ease to their new places one by one; `onPlay(resolverId?)` covers the row and each icon |
 | A service's play button (a source icon) | `SourceIconButton` (`TrackSources` for the column) | `source-icon-button.js` (re-exported by `track-lists.js`) | The plug-in's colour and logo, "Play from X (95% match)"; `quiet` on the dark queue drawer (`.source-quiet`: faded and desaturated at rest, full on hover or focus) |
 | A page's coloured header | `PageHero` | `page-hero.js` | 320px, collapsing to 80px; gradient and pattern from `PAGE_COLORS`; the page passes `expanded` and `collapsedContent`. The artist page's photo hero is the one other design |
 | A page's Filter… box | `FilterBox` | `filter-box.js` | Opens focused; an empty box closes on blur; ✕ or Escape empties and closes it (and its Escape doesn't close a dialog around it) |
@@ -344,7 +344,7 @@ TrackRow({ track, number, lead, isNowPlaying, sources, allResolvers, onPlay, onO
 ```
 
 - The row every page list renders: History, a friend's history, Recommendations, Charts, the playlist page, Collection, Search and an album's tracklist (10 copies until 2026-11-15). The queue drawer's row has its own layout.
-- `sources` is `{ trackSources, playbackResolvers, resolverOrder }`; the row runs `sourceRowState` on it, so a row resolving shows a shimmer and an unplayable one is dimmed. A local file's Local Files icon is one more source, in the user's source order.
+- `sources` is `{ trackSources, looking, playbackResolvers, resolverOrder }`; the row runs `sourceRowState` on it, so a row resolving shows a shimmer and an unplayable one is dimmed. A local file's Local Files icon is one more source, in the user's source order.
 - `onPlay(resolverId?)` is both the row click and each source icon's, so they can't disagree about the queue or the context.
 - Columns: `number` (or `lead`) 32px · title (flex 1) · artist (flex 0.7, a link when `onOpenArtist`) · `cells` (`{ content, width | flex, align, onClick }`) · icons, right-aligned (`--source-col`: one 24px slot per playable service, at most 140px; `sourcesWidth` overrides) · `duration` 50px, right-aligned, last. The icons always touch the duration and the durations line up down the row's end. `TrackRowSkeleton` has the same columns.
 
@@ -486,7 +486,7 @@ Props: `size` (default 24; a `w-*`/`h-*` class or `style` overrides it), `classN
 
 ### Service Logos
 
-Large service logos are stored in the `SERVICE_LOGOS` object (`brand-logos.js`), sized `w-16 h-16` and mostly white for coloured backgrounds. Services include: Spotify, Apple Music, Amazon Music, YouTube, Bandcamp, SoundCloud, Subsonic, Local Files, MusicBrainz, Last.fm, Libre.fm, ListenBrainz, ChatGPT, Claude, Gemini, Ollama, Shuffleupagus, Wikipedia, Discogs, Bandsintown, Songkick, SeatGeek, Ticketmaster and Achordion. SoundCloud and Subsonic are images; the rest are SVGs.
+Large service logos are stored in the `SERVICE_LOGOS` object (`brand-logos.js`), sized `w-16 h-16` and mostly white for coloured backgrounds. Services include: Spotify, Apple Music, Amazon Music, YouTube, Bandcamp, SoundCloud, Subsonic, Local Files, MusicBrainz, Last.fm, Libre.fm, ListenBrainz, ChatGPT, Claude, Gemini, Ollama, Custom LLM (our own drawing of an AI chip, since it isn't one company's service), Shuffleupagus, Wikipedia, Discogs, Bandsintown, Songkick, SeatGeek, Ticketmaster and Achordion. SoundCloud and Subsonic are images; the rest are SVGs. Every plug-in in `plugins-src/` has one (`tests/ui/service-logos.test.js`), and mobile copies them, so a new plug-in's logo is added here first.
 
 ### Custom Icons
 
@@ -524,6 +524,7 @@ Every transition and short animation runs on these (`index.html`, #1450). Reduce
 | `--ease-standard` | `cubic-bezier(0.4, 0, 0.2, 1)` | A change in place (Tailwind's default) |
 | `--ease-out` | `cubic-bezier(0, 0, 0.2, 1)` | Something arriving |
 | `--ease-in` | `cubic-bezier(0.4, 0, 1, 1)` | Something leaving |
+| `--motion-stagger` | 60ms | Between one item and the next when several move in turn (a track row's source icons) |
 
 - **In classes:** `transition-colors` / `-opacity` / `-transform`, or `transition-[box-shadow,border-color]` for two, with `duration-fast` / `-base` / `-slow` / `-deliberate` and `ease-out` / `ease-in` (all read the tokens; `tailwind.config.js`).
 - **Inline:** `transition('opacity transform', 'slow', 'out')` from `lib/motion.js`. It refuses `all` and off-scale names.
@@ -548,6 +549,7 @@ Every transition and short animation runs on these (`index.html`, #1450). Reduce
 | `tooltip-in` | `.tooltip-panel` | The shared tooltip |
 | `menuIn` | `[role="menu"]`, `[role="listbox"]` | Menus and pick lists (`Menu`, `SortMenu`) fade and drop 4px in, on `--motion-base` |
 | `sidePanelIn` | a modal dialog that isn't `.modal-panel` | The Add to playlist panel slides 16px out from the sidebar, on `--motion-slow` |
+| `motionFadeIn` | `.source-fade-in` | A source icon joining a track row already on screen, in its turn; the icons that stay slide on `.source-slot` |
 | `motionFadeIn` | `.motion-fade-in` | Content that swaps as it mounts: the page hero's full and collapsed sides, so they don't pop while its height animates |
 | `toastIn` | `.motion-rise-in` | Rises an element in from below; no current user (the Shuffleupagus prompt panel it was made for was removed in #1020) |
 | `fadeIn` | inline `animation` | Concert rows appearing |

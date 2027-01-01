@@ -24,12 +24,13 @@ const ALLOWED_STORE_KEYS = new Set([
   'auto_launch_spotify', 'autoPinnedFriendIds',
   'cache_ai_suggestions', 'cache_album_art', 'cache_album_release_ids', 'cache_album_track_counts', 'cache_artist_data',
   'cache_artist_images', 'cache_charts', 'cache_concerts', 'cache_mbid_mapper', 'cache_new_releases', 'cache_playlist_covers', 'cache_track_sources',
+  'close_to_tray',
   'concerts_location', 'concerts_location_coords', 'concerts_location_radius',
   'discovery_seen_charts', 'discovery_seen_concerts', 'discovery_seen_criticsPicks', 'discovery_seen_newReleases', 'discovery_seen_recommendations',
   'discord_presence_enabled',
   'friends', 'home_suggestions_auto_refresh', 'ui_zoom', 'last_active_view', 'local_playlists', 'media-key-handling',
   'meta_service_configs', 'pinnedFriendIds', 'playback_abr', 'playback_quality', 'playback_spatial', 'playlists_view_mode',
-  'recommendation_blocklist', 'remember_queue', 'resolver_blocklist',
+  'recommendation_blocklist', 'remember_queue', 'resolver_blocklist', 'recent_play_contexts',
   'resolver_order', 'resolver_order_memory', 'playback_off_resolvers', 'recommendations_off_resolvers', 'library_off_resolvers', 'metadata_off_resolvers', 'resolver_sync_settings', 'resolver_volume_offsets',
   'artist_bio_source',
   'saved_playback_context', 'saved_queue', 'saved_queue_position', 'saved_shuffle_state', 'saved_volume', 'repeat_mode',
@@ -62,7 +63,7 @@ const ALLOWED_STORE_KEYS = new Set([
   'cache_plugin_libraries',
 ]);
 
-function registerStoreIpc({ ipcMain, store, app, getPluginsCacheDir }) {
+function registerStoreIpc({ ipcMain, store, app, getPluginsCacheDir, isWritesPaused = () => false }) {
   ipcMain.handle('store-get', (event, key) => {
     if (!ALLOWED_STORE_KEYS.has(key)) {
       console.warn(`⚠️ Blocked store-get for non-whitelisted key: ${key}`);
@@ -106,6 +107,9 @@ function registerStoreIpc({ ipcMain, store, app, getPluginsCacheDir }) {
   });
 
   ipcMain.handle('store-set', (event, key, value) => {
+    if (isWritesPaused()) {
+      return false;
+    }
     if (!ALLOWED_STORE_KEYS.has(key)) {
       console.warn(`⚠️ Blocked store-set for non-whitelisted key: ${key}`);
       return false;
@@ -115,6 +119,9 @@ function registerStoreIpc({ ipcMain, store, app, getPluginsCacheDir }) {
   });
 
   ipcMain.handle('store-delete', (event, key) => {
+    if (isWritesPaused()) {
+      return false;
+    }
     if (!ALLOWED_STORE_KEYS.has(key)) {
       console.warn(`⚠️ Blocked store-delete for non-whitelisted key: ${key}`);
       return false;
@@ -124,6 +131,9 @@ function registerStoreIpc({ ipcMain, store, app, getPluginsCacheDir }) {
   });
 
   ipcMain.handle('store-clear', async () => {
+    if (isWritesPaused()) {
+      return { success: false, error: 'restore_in_progress' };
+    }
     console.log('=== Reset Application Data ===');
 
     // Clear all electron-store data

@@ -47,7 +47,7 @@ for (playlist in localPlaylists) {
         // Create new remote; link on success.
         createRemote(playlist)
     } else if (playlist.locallyModified) {
-        // Push updates. On a 404, desktop marks pendingAction = "remote-deleted"
+        // Push updates. On a confirmed 404, desktop marks pendingAction = "remote-deleted"
         // and shows a banner; mobile detaches the mirror instead (see below).
         pushToRemote(playlist, syncInfo.externalId)
     }
@@ -76,7 +76,7 @@ for (playlist in localPlaylists) {
 }
 ```
 
-**A playlist deleted on the provider is handled differently on purpose.** Desktop keeps the mirror, flagged `pendingAction: 'remote-deleted'`, and the playlist page's banner offers Delete locally too, Stop syncing and Re-create. Mobile detaches the mirror instead: it drops the link and N-way token and excludes that provider in the playlist's channel override ([parachord-mobile#528](https://github.com/Parachord/parachord-mobile/pull/528), `DeadMirrorReconcile.kt`). Desktop also looks for them on every sync, with mobile's rules: a mirror missing from the provider's full list is only a suspect, only a definite 404 confirms it, and more than 30 missing at once checks nothing. On desktop that check covers ListenBrainz mirrors in the legacy sync path only (parachord#1271); elsewhere a deleted mirror is found when a push gets a 404. Links are per device and neither client recreates the playlist, so the difference damages no data. Decided in parachord#1269; don't port the flag to mobile.
+**A playlist deleted on the provider is handled differently on purpose.** Desktop keeps the mirror, flagged `pendingAction: 'remote-deleted'`, and the playlist page's banner offers Delete locally too, Stop syncing and Re-create. Mobile detaches the mirror instead: it drops the link and N-way token and excludes that provider in the playlist's channel override ([parachord-mobile#528](https://github.com/Parachord/parachord-mobile/pull/528), `DeadMirrorReconcile.kt`). Desktop also looks for them on every sync, with mobile's rules: a mirror missing from the provider's full list is only a suspect, only a definite 404 confirms it, and more than 30 missing at once checks nothing. Since parachord#1719 a 404 also counts only while the service is answering (a playlist it lists has to answer too), and desktop unflags a mirror that's back in the list. On desktop that check covers ListenBrainz mirrors in the legacy sync path only (parachord#1271); elsewhere a deleted mirror is found when a push gets a 404 that the service's list confirms. Links are per device and neither client recreates the playlist, so the difference damages no data. Decided in parachord#1269; don't port the flag to mobile.
 
 Both the background timer and any "sync now" action must run the full create-OR-push-update flow, not just create-if-missing. If you split them into two code paths, make sure both do the same work — don't let only the background timer push updates, or users won't see uploads until the next cadence tick.
 
@@ -212,6 +212,8 @@ The corollary: **don't make the JS-fallback or auth-failed kill-switch session-p
 Absent on both sides is "no opinion"; a result with no album ranks in (b), so it never beats (a) and never loses to (c).
 
 A plug-in that answers **one** track (still the shape every plug-in has until it switches) is a one-item list: it goes through the same tiers, so a plug-in that picked does not thereby get its answer trusted. Its own order decides nothing there because there is nothing to order. `sameArtistCredit` now lives in `sync-providers/confidence-scoring.js`, so the Kotlin `ResolverScoring.kt` needs it too to keep that file matching. `scoreConfidence` and `selectBestMatch` must apply the same artist and title rules as desktop's `validateResolvedTrack`, described under "Match Confidence + Selection Floor" in [playback.md](playback.md). Every row of `ARTIST_CREDIT_VECTORS` in `tests/helpers/artist-credit-vectors.js` must return the same score, in both directions. If mobile drifts, one client plays a source the other refuses for the same track, and the sync hydration paths mint an id on one client that the other won't.
+
+**A sync push's id lookup ranks the same way.** Desktop's Spotify and Apple Music `resolveTracks` pick from all of a search's results with `pickTrackMatch`, each result carrying its album and ISRC and the request the track's album, ISRC and MBID, then require `scoreConfidence` ≥ 0.6 (`pickLookupMatch`, `sync-providers/pick-lookup-match.js`; see "Sync hydration" in [playback.md](playback.md)). Mobile's `searchForTrackId` must reach the same choice through `selectBestMatch`. If it scores only the first result, the two clients write different recordings of one song to a shared remote playlist, and a track whose right match is listed second is dropped from the push.
 
 ### Android Parity Requirements (recommendations provider capability)
 
